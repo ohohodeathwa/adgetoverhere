@@ -1,7 +1,7 @@
 //@name AD_get_over_here
-//@display-name AD야 잠깐 와봐 v3.0.1
+//@display-name AD야 잠깐 와봐 v3.1.0
 //@api 3.0
-//@version 3.0.1
+//@version 3.1.0
 //@update-url https://raw.githubusercontent.com/ohohodeathwa/adgetoverhere/main/ad_get_over_here.js
 //@link https://github.com/ohohodeathwa/adgetoverhere Documentation
 
@@ -85,6 +85,45 @@
   // v3.0.0 9단계 지난 스토리 아크(10-24 ② 결정 #4 · #5 연작 · ④ 메모 「지난 아크」) — 방마다 1건 { v, items: [{ id, part, text, plan, state, turns, endedAt }] }
   //   다음 부를 저장하는 순간의 앞 부(스토리 아크 글 · 시작점 기록 · 진행 상황 · 그때의 아크 턴) · 「이전 채팅에서 받아오기」가 함께 가져옴(부마다 새 채팅방으로 가는 흐름 · Claude가 고름)
   const ARCPAST_PREFIX = 'ad_plugin:arcpast:';
+  // v3.1.0 LD(섹연출 플러그인) 연동 — 켜짐 표시 키(11-28 협의기록 「켜짐 표시 키 및 챕터 자리 · 기본 지침 공유」 · 기획자님 「ld 연동이 들어가면, ad봇 연동 때마냥 ad 플러그인 버전은 3.1.0이 되어야함」)
+  //   방마다 1건 { v, turn, chatId, at, guide, ooc, arcTurn, chapter, nextChapter }
+  //     turn = 적은 때의 입력 수(countTurns) · chatId = 그 요청의 마지막 입력의 메시지 번호(화면에서 저장해 적은 표시는 같은 턴의 요청 값 · 없으면 null)
+  //     guide = 그 요청에 진행 가이드를 끼움 · ooc = 큐의 숨김 OOC를 붙임(화면에서 저장해 적은 표시는 같은 턴의 요청 값 · 없으면 false)
+  //     arcTurn = 그 턴의 아크 턴(스토리 아크가 없으면 null) · chapter = 그 턴에 가이드가 가리킨 챕터 번호 · nextChapter = 아크 턴 + 1의 챕터 번호(가이드가 실리지 않는 자리는 null)
+  //   적는 때 = 본 채팅 요청(스토리 아크나 큐가 있는 채팅방 · 숨김 OOC가 붙은 요청) · 화면에서 스토리 아크 · 큐시트를 저장할 때 — 둘 다 없는 채팅방에는 만들지 않음(Claude가 고름)
+  //   LD가 읽음(읽기만) · 저장 키 표(ROOM_KEYS)에는 올리지 않음(화면 이름표가 없는 표시 · 넣어두기에 싣지 않고 데이터 청소는 따로 한 줄 · Claude가 고름)
+  const ACTIVE_PREFIX = 'ad_plugin:active:';
+  // LD가 적는 키(AD는 읽기만 · 같은 협의기록): 켜짐 표시 { v, turn, chatId, at, hasPlan, guideline: 'custom' | 'default' } · 이 채팅의 LD 지침 { v, text, updatedAt } · 기본 지침 { v, text }
+  const LD_ACTIVE_PREFIX = 'ld_plugin:active:';
+  const LD_GUIDELINE_PREFIX = 'ld_plugin:guideline:';
+  const LD_DEFAULT_GUIDELINE_KEY = 'ld_plugin:default_guideline:v1';
+  const LD_HEAD = '[LD_DIRECTIVE'; // LD가 본 채팅 요청에 끼우는 글의 열림 줄 앞머리(부제가 바뀌어도 이 앞머리는 그대로 · 협의기록 「조율 문장과 머리 이름」)
+  // v3.1.0 LD가 켜져 있을 때만 모델에게 가는 글 여섯 자리(11-28 Claude 초안 → 안티그래비티 감사의 보완 방향 → 기획자님 「보완방향대로 반영할것」)
+  //   방향(11-28 기획자님 「ad의 스토리를 기본으로 ld의 에로틱한 서사를 더 얹어주는 것」 · 「그 턴 선택을 살려」): AD의 글은 스토리 아크의 사건 진도에만 닿고, LD가 얹은 장면은 그 턴에 끝까지 쓰임
+  //   LD 표시가 없으면 이 글들은 어디에도 실리지 않음(진행 가이드 · 숨김 OOC · 점검 지침 · 자료가 3.0.1과 같음)
+  // ① 진행 가이드: 끝 줄(Stop this reply …) 바로 앞에 보탬 · 끝 줄은 그대로 맨 끝
+  const ARC_GUIDE_LD = [
+    "A second block in this request, headed [LD_DIRECTIVE, directs an erotic scene to be played inside this chapter. The limits in this guide are about the arc's plot events only (the chapter task, its end condition, the next chapter). They are not limits on that scene: play it in full, to its end, within this reply.",
+    'Even when the physical or sexual acts directed in [LD_DIRECTIVE] go beyond the relationship stage this chapter describes, never tone them down, soften them or put them off.',
+    'For the line below, "this beat" includes that scene played to its end.',
+  ];
+  //   이 턴 입력에 숨김 OOC가 붙은 요청이면 한 줄 더(가이드의 멈춤 글 줄과 ②가 같은 말을 하게 · Claude가 고름)
+  const ARC_GUIDE_LD_STOP = 'Where the stop note at the end of the input and [LD_DIRECTIVE] overlap, [LD_DIRECTIVE] comes first: the scene it directs is still played in full in this reply.';
+  // ② 큐의 숨김 OOC: 큐로 보낸 턴의 숨김 OOC 뒤에 덧붙임
+  const CUE_OOC_LD = '(OOC: 위의 멈춤과 [LD_DIRECTIVE]가 겹칠 때는 [LD_DIRECTIVE]가 우선하므로, [LD_DIRECTIVE]의 장면은 축소 없이 이번 턴 안에서 끝까지 쓴다)';
+  // ④ 점검 · 정기 점검: 점검 지침의 머리 넷 설명 뒤 · 판정 블록 설명 앞
+  const ARC_CHECK_LD_LINE = "This chat also runs a second plugin (LD) that layers scenes onto the turns. Explicit erotic, romantic, or sexual scenes and physical intimacy in the chat that play inside the current chapter are staging within the arc, even when they go beyond the relationship stage the chapter describes. Do not list them under 「스토리 아크와 어긋난 곳」 and do not set fix to true because of them. If such a scene has already played out a planned cue's event, report that cue in cue_ahead as usual.";
+  // ⑤ 편집회의 · ⑥ 스토리 아크와 큐시트 작성 · ③ 큐의 (OOC: …) 줄을 쓰는 법: 자료의 LD 지침 칸 머리에 세 줄(편집회의도 스토리 아크와 큐를 고쳐 쓰므로 한 칸에 같이 · 자리 = Claude가 고름)
+  const LD_CTX_HEAD = "[LD GUIDELINE (the Director's guideline for LD in this chat — written by the Director)]";
+  const LD_CTX_RULES = [
+    "The Director also runs LD in this chat: a second plugin that layers scenes onto each turn, following the guideline below. Read it as part of the Director's intent. When you advise or draft, keep the story arc as the base and think about how those scenes sit on top of it. Do not weaken, soften or argue against the guideline.",
+    "When you write or revise the story arc or cues: keep the plot progression exactly as planned, and season it with the guideline — actively weave erotic and sexual scenes that fit the guideline into the flow of the chapters and cues, as part of what happens there. Such a scene never replaces a chapter task or its end condition, and the plan's turn counts stay as they are.",
+    'When you write the (OOC: …) line of a cue: it holds back a plot event only — a move in place or time, a new arrival, a revelation. Never word an (OOC: …) line to restrict physical intimacy, erotic/sexual escalation, or a character summoned by [LD_DIRECTIVE].',
+  ];
+  const LD_CTX_NO_TEXT = '(No guideline text is stored for this chat: LD is running on its built-in default guideline.)';
+  // 깃발 둘 — 부르는 쪽이 호출 바로 앞에서 켜고, 그 호출이 읽자마자 끔(사이에 기다림이 없음)
+  let ldCtxNext = false;   // 다음 buildContextBlock 호출의 자료에 LD 지침 칸을 싣는가(편집회의 · 스토리 아크 작성 · 큐 작성)
+  let ldCheckNext = false; // 다음 arcCheckTask 호출의 점검 지침에 ④ 줄을 싣는가(arcCheckCall)
   // v3.0.0 9단계 짝 로어북(10-24 ② 결정 #7 「AD 진행 기록」 한 항목 · 이 채팅방 로어북) — 본문 머리의 리스 꾸밈 줄 = 이 항목의 본문으로 다른 로어북 항목을 켜지 않음
   //   (늘 켜지는 항목이라, 본문에 적힌 인물 이름이 매 턴 그 인물의 항목을 켜지 않게 · 관계 탭 인물 항목과 같은 까닭 · Claude가 고름)
   const PAIR_ENTRY_NAME = 'AD 진행 기록';
@@ -141,7 +180,7 @@
   const SETTING_ID = 'ad-plugin-setting';
   // v2.2.0 구간별 고정 제한(로어북 60,000자 · 장기기억 20,000자 · 변수 값 4,000자) 폐지 → 토큰 안전장치 하나로(기획자님 09-29)
   const FENCE = '```';
-  const AD_VERSION = '3.0.1';
+  const AD_VERSION = '3.1.0';
   // v2.3.0 AD 카드 연동(회의 기억) — 기획자님 09-30 확정(dev_notes 2.3.0 절):
   // 회의 응답마다 끝에 <meeting_memo> 한 줄(질문 요지 · 답 요지 · 마지막 말)을 받아 회의 목록 항목에 저장하고,
   // AD 카드의 본 모델 요청 때 모든 카드 · 모든 채팅을 통틀어 최근 N건을 <meeting_notes> 시스템 메시지로 끼운다. 카드 · 채팅에 쓰는 것 0.
@@ -1051,6 +1090,7 @@
   async function saveArc(room, text) {
     if (text && text.trim()) await state.storage.setItem(ARC_PREFIX + room, text);
     else await state.storage.removeItem(ARC_PREFIX + room);
+    await touchActive(room); // v3.1.0 LD 연동: 화면에서 스토리 아크를 저장하면 켜짐 표시를 지금 턴으로
   }
 
   // v3.0.0 스토리 아크 진행 = 채팅(room) 단위 { v, baseTurn, meta, createdAt }
@@ -1062,6 +1102,7 @@
   async function saveArcPlan(room, plan) {
     if (plan) await state.storage.setItem(ARCPLAN_PREFIX + room, plan);
     else await state.storage.removeItem(ARCPLAN_PREFIX + room);
+    await touchActive(room); // v3.1.0 LD 연동: 진행 키(시작 턴 · 진행 가이드 스위치)가 바뀌면 켜짐 표시의 챕터 자리도 지금 값으로
   }
 
   // v3.0.0 9단계(11-12) 아크 턴을 세는 기준을 한곳에: 아크 턴 = 채팅의 입력 수 − arcBaseOf(진행 키)
@@ -1167,6 +1208,97 @@
     catch (e) { return env.turns | 0; }
   }
 
+  // ---- v3.1.0 LD 연동: 켜짐 표시(위 ACTIVE_PREFIX 주석) ----
+  // 그 턴의 자리 — 진행 가이드와 같은 셈(arcGuideForNow · arcGuideText): 스위치가 켜졌고 · 챕터 모양으로 읽히고 · 아크 턴이 1 이상이고 · 지금 챕터가 있을 때만 챕터 번호
+  //   arcPosition은 0턴을 1턴으로 올려 잡으므로 「1 이상」을 따로 봄 · 챕터 사이 빈 턴은 앞 챕터(진행 가이드와 같음)
+  function arcSpotOf(arcText, plan, turns) {
+    if (!(arcText && String(arcText).trim())) return { arcTurn: null, chapter: null, nextChapter: null };
+    const parsed = parseArcCells(arcText);
+    const t = (turns | 0) - arcBaseOf(plan);
+    const out = { arcTurn: t, chapter: null, nextChapter: null };
+    if (!arcGuideOn(plan, parsed)) return out;
+    if (parsed.source !== 'v3' && parsed.source !== 'parsed') return out;
+    const at = (x) => {
+      if (!(x >= 1)) return null;
+      const p = arcPosition(parsed.cells, x);
+      return ((p.kind === 'in' || p.kind === 'gap') && p.cell) ? p.cell.n : null;
+    };
+    out.chapter = at(t);
+    out.nextChapter = at(t + 1);
+    return out;
+  }
+  // 본 채팅 요청 끝에 적음(onBeforeRequest) — formated = 끼우기를 마친 배열 · 스토리 아크도 큐도 숨김 OOC도 없는 채팅방에는 적지 않음
+  async function noteActiveForRequest(room, formated) {
+    if (!room || !room.slot || !room.slot.room) return;
+    const rk = room.slot.room;
+    const arc = await loadArc(rk);
+    const hasArc = !!(arc && arc.trim());
+    let ooc = false;
+    try { ooc = !!(await oocOnce(room)); } catch (e) { ooc = false; }
+    if (!hasArc && !ooc && !(await loadCues(rk)).length) return;
+    const turns = countTurns(room.chat);
+    const spot = arcSpotOf(arc, hasArc ? await loadArcPlan(rk) : null, turns);
+    const guide = hasArcGuide(formated);
+    await state.storage.setItem(ACTIVE_PREFIX + rk, {
+      v: 1, turn: turns, chatId: (room.input && room.input.chatId != null) ? room.input.chatId : null, at: Date.now(),
+      guide, ooc, arcTurn: spot.arcTurn, chapter: guide ? spot.chapter : null, nextChapter: spot.nextChapter,
+    });
+  }
+  // 화면에서 스토리 아크 · 큐시트를 저장할 때 적음(saveArc · saveArcPlan · saveCues의 끝) — 화면이 보고 있는 채팅방만(그 방의 입력 수를 셀 수 있을 때)
+  //   같은 턴의 요청이 적은 guide · ooc · chatId는 그대로 두고 턴과 챕터 자리만 지금 값으로 · 스토리 아크도 큐도 없어졌으면 표시를 지움 · 실패해도 저장은 그대로
+  async function touchActive(rk) {
+    try {
+      if (!rk || !state.env || state.env.room !== rk || !state.storage) return;
+      const arc = await loadArc(rk);
+      const hasArc = !!(arc && arc.trim());
+      if (!hasArc && !(await loadCues(rk)).length) { await state.storage.removeItem(ACTIVE_PREFIX + rk); return; }
+      const turns = await chatTurnsNow(state.env);
+      const prev = await state.storage.getItem(ACTIVE_PREFIX + rk);
+      const same = !!(prev && typeof prev === 'object' && prev.v === 1 && prev.turn === turns);
+      const spot = arcSpotOf(arc, hasArc ? await loadArcPlan(rk) : null, turns);
+      const guide = same ? prev.guide === true : false;
+      await state.storage.setItem(ACTIVE_PREFIX + rk, {
+        v: 1, turn: turns, chatId: (same && prev.chatId != null) ? prev.chatId : null, at: Date.now(),
+        guide, ooc: same ? prev.ooc === true : false, arcTurn: spot.arcTurn, chapter: guide ? spot.chapter : null, nextChapter: spot.nextChapter,
+      });
+    } catch (e) { /* 표시를 적지 못해도 저장은 그대로 */ }
+  }
+  // LD가 이 채팅방에서 켜져 있는가 — { live, guideline }(guideline = 'custom' | 'default' | null)
+  //   판별 = LD의 켜짐 표시의 턴이 지금 입력 수 − 1 이상 · 본 채팅 요청에서는 받은 배열에 LD의 머리(LD_HEAD)가 이미 있는지도 봄(협의기록의 판별 줄)
+  async function ldStateFor(rk, turnsNow, formated) {
+    const out = { live: false, guideline: null };
+    if (Array.isArray(formated) && formated.some((m) => m && typeof m.content === 'string' && m.content.includes(LD_HEAD))) out.live = true;
+    let d = null;
+    try { d = await state.storage.getItem(LD_ACTIVE_PREFIX + rk); } catch (e) { d = null; }
+    if (d && typeof d === 'object' && d.v === 1 && Number.isFinite(d.turn)) {
+      if (d.turn >= (turnsNow | 0) - 1) out.live = true;
+      if (out.live && (d.guideline === 'custom' || d.guideline === 'default')) out.guideline = d.guideline;
+    }
+    return out;
+  }
+  // 이 채팅방의 LD 지침 글(LD가 켜져 있을 때만 · 빈칸이어서 기본 지침으로 도는 중이면 LD가 적어 둔 기본 지침 글 · 없으면 빈 글)
+  async function ldGuidelineFor(rk, turnsNow) {
+    const s = await ldStateFor(rk, turnsNow, null);
+    if (!s.live) return '';
+    try {
+      if (s.guideline !== 'default') {
+        const g = await state.storage.getItem(LD_GUIDELINE_PREFIX + rk);
+        const text = (g && typeof g === 'object' && typeof g.text === 'string') ? g.text.trim() : '';
+        if (text) return text; // 글이 비어 있으면 아래의 기본 지침 글로(LD는 빈칸이면 기본 지침으로 도므로)
+      }
+      const d = await state.storage.getItem(LD_DEFAULT_GUIDELINE_KEY);
+      return (d && typeof d === 'object' && typeof d.text === 'string') ? d.text.trim() : '';
+    } catch (e) { return ''; }
+  }
+  // 이 본 채팅 요청에서 LD가 켜져 있는가 — 요청마다 한 번만 읽음(진행 가이드 단계와 OOC 단계가 같이 씀 · room.formated = 받은 배열)
+  async function ldLiveForRequest(room) {
+    if (!room || !room.slot || !room.slot.room) return false;
+    if (room.ldLive === undefined) {
+      try { room.ldLive = (await ldStateFor(room.slot.room, countTurns(room.chat), room.formated || null)).live; } catch (e) { room.ldLive = false; }
+    }
+    return room.ldLive === true;
+  }
+
   // 큐시트 = 채팅(room) 단위
   async function loadCues(room) {
     const d = await state.storage.getItem(CUE_PREFIX + room);
@@ -1192,6 +1324,7 @@
     }, appended);
     if (items && items.length) await state.storage.setItem(CUE_PREFIX + room, { items });
     else await state.storage.removeItem(CUE_PREFIX + room);
+    await touchActive(room); // v3.1.0 LD 연동: 화면에서 큐시트를 저장하면 켜짐 표시를 지금 턴으로
   }
 
   // v3.0.0 4단계 큐의 OOC(11-05 결정 #5 · 11-06 #16 · #17 · #37 · 이름 = 11-07 결정 #38)
@@ -3055,7 +3188,12 @@
 
   // AD 본인 카드 판별 — 이름 AD + 설명에 assistant director(AD 카드 2.0.0 디스크립션에 있는 낱말). 이스터에그와 회의 기억 연동이 같이 쓴다.
   function isAdCharacter(char) {
+    if (isAdLdCharacter(char)) return true; // v3.1.0: 합본 카드 「AD & LD」도 AD 본인 카드로 봄(11-28 기획자님 「판별에 보태줘」)
     return !!char && String(char.name || '').trim().toUpperCase() === 'AD' && /assistant director/i.test(char.desc || '');
+  }
+  // v3.1.0 합본 카드 판별 — 이름 「AD & LD」(대소문자 · 앞뒤 빈칸은 가리지 않음) + 설명에 assistant director. 이름이 AD인 카드는 위 isAdCharacter의 본래 줄이 그대로 봄(LD 쪽은 합본 이름 한 가지로 봄 · 협의기록 줄기 262)
+  function isAdLdCharacter(char) {
+    return !!char && String(char.name || '').trim().toUpperCase() === 'AD & LD' && /assistant director/i.test(char.desc || '');
   }
 
   // 방 키 = 카드 chaId + 채팅 id(없으면 자리 번호) — resolveEnv와 3단계 진행 가이드(요청 때 방을 새로 읽음)가 같은 규칙으로 쓴다
@@ -3463,6 +3601,7 @@
 
   async function buildContextBlock(opts) {
     opts = opts || {};
+    const ldWanted = ldCtxNext; ldCtxNext = false; // v3.1.0 LD 연동: 부르는 쪽이 바로 앞에서 켠 깃발(이 호출의 자료에 LD 지침 칸을 실을지) · 읽자마자 끔
     const rpMaster = (opts.rpMaster != null) ? !!opts.rpMaster : !!state.settings.rpMaster;
     const recentCount = (opts.recentCount != null) ? (opts.recentCount | 0) : (state.settings.recentCount | 0);
     const env = opts.env || state.env; // v3.0.0 7c: 정기 점검 = 응답이 난 채팅의 자리(화면의 방과 다를 수 있음)
@@ -3741,6 +3880,23 @@
     if (relLines.length) {
       for (const l of relLines) { parts.push(l); brk.etc += estTokens(l); }
       parts.push('');
+    }
+
+    // v3.1.0 LD 연동 ⑤ · ⑥ · ③(11-28 협의기록 범위 4 · LD 설계 1-46 「편집회의 : ld쪽의 지침을 보고, 그것과 엮어서 생각」 「스토리아크와 큐시트 진도를 훼손하지 않으면서도」):
+    //   편집회의 · 스토리 아크 작성 · 큐 작성 호출에만(ldWanted) · 이 채팅에서 LD가 켜져 있을 때만 · LD의 키는 읽기만 · LD가 없으면 자료는 지금 글과 같음
+    //   문자열 자료라 토큰 안전장치에서 보장되는 몫으로 셈(아래 room 셈에 들어감 · 최근 대화 등이 그만큼 먼저 줄어듦)
+    if (ldWanted && env && env.room) {
+      try {
+        const turnsLd = countTurns(chat);
+        if ((await ldStateFor(env.room, turnsLd, null)).live) {
+          const gl = (await ldGuidelineFor(env.room, turnsLd)) || LD_CTX_NO_TEXT;
+          parts.push(LD_CTX_HEAD);
+          for (const l of LD_CTX_RULES) { parts.push(l); brk.etc += estTokens(l); }
+          parts.push(gl);
+          brk.etc += estTokens(gl);
+          parts.push('');
+        }
+      } catch (e) { /* LD 자료를 읽지 못하면 싣지 않음 */ }
     }
 
     // 최근 RP 로그 — 가장 최근 2개(유저 입력 + 응답) = 어떤 설정에서도 보장. 나머지 = 토큰 안전장치 예산 대상(오래된 것부터 잘림)
@@ -4321,6 +4477,7 @@
     if (lastMsg && lastMsg.role === 'user' && lastMsg.diag && state.env) {
       try { diag = await buildDiagBlock(state.env, lastMsg.diag); } catch (e) { console.warn('[AD] 진단 자료를 읽지 못함', e); diag = null; }
     }
+    ldCtxNext = true; // v3.1.0 LD 연동 ⑤: 편집회의의 자료에 LD 지침 칸을 실음(이 채팅에서 LD가 켜져 있을 때만 · buildContextBlock이 읽고 끔)
     const ctx = await buildContextBlock({ hooks, relation, reserve: diag ? diag.tok : 0 });
     const messages = [
       { role: 'system', content: persona },
@@ -4804,6 +4961,8 @@
     if (o.stop) L.push('The input for this turn ends with a stop note (OOC). Whatever that note holds back waits for a later turn, even when a line above places it in this chapter.');
     // 가이드가 답에 새지 않게(1라운드 카룬다 정기 점검 판 15 · 20턴 답 끝의 「Pacing Note」 줄)
     L.push('Keep this guide out of the reply: do not mention or annotate the guide, the arc, chapter numbers, turn counts or pacing, and add no note about them.');
+    // v3.1.0 LD 연동 ①: LD가 켜진 요청(o.ld)이면 끝 줄 앞에 LD가 얹은 장면에 대한 줄을 보탬 · 숨김 OOC가 붙은 턴이면 한 줄 더 · 끝 줄은 그대로 맨 끝
+    if (o.ld) { for (const line of ARC_GUIDE_LD) L.push(line); if (o.stop) L.push(ARC_GUIDE_LD_STOP); }
     L.push('Stop this reply once this beat is done. Do not jump ahead to later events.');
     return L.join('\n');
   }
@@ -5219,6 +5378,7 @@
     }
     const messages = [
       { role: 'system', content: personaBlock() },
+      ...((ldCtxNext = true), []), // v3.1.0 LD 연동 ⑥: 스토리 아크 작성 · 각색 · 다음 부 · 점검 반영 각색의 자료에 LD 지침 칸을 실음(바로 아래 호출이 읽고 끔 · 이 줄은 배열에 아무것도 넣지 않음)
       { role: 'system', content: await buildContextBlock(ctxOpts) },
       { role: 'user', content: directive },
     ];
@@ -5411,6 +5571,7 @@
     // 10-25 결정 #3: 큐시트(작성 · 이어서 생성 · 각색)도 RP 마스터 설정과 상관없이 로어북 전체를 본다(스토리 아크와 같은 얼개 자료)
     const messages = [
       { role: 'system', content: personaBlock() },
+      ...((ldCtxNext = true), []), // v3.1.0 LD 연동 ⑥ · ③: 큐 작성 · 이어서 생성 · 각색 · 다시 맞추기의 자료에 LD 지침 칸을 실음(바로 아래 호출이 읽고 끔 · 이 줄은 배열에 아무것도 넣지 않음)
       { role: 'system', content: await buildContextBlock({ hooks, relation, rpMaster: true, env: opts.env, arcText: opts.arcText, cues: opts.cues }) }, // 7c: 정기 점검의 다시 맞추기 = 응답이 난 채팅의 값(없으면 화면 값)
       { role: 'user', content: directive },
     ];
@@ -6994,6 +7155,8 @@
     const verdict = hookOpt
       ? ARC_VERDICT_LINES.map((l) => l.replace('"cue_ahead": null}', '"cue_ahead": null, "hooks": []}')).concat(arcVerdictHookLines(hookOpt.known))
       : ARC_VERDICT_LINES;
+    // v3.1.0 LD 연동 ④: 이 점검 호출의 채팅에서 LD가 켜져 있으면(arcCheckCall이 켠 깃발) 머리 넷 설명 뒤에 한 줄을 보탬 · 깃발은 읽자마자 끔
+    if (ldCheckNext) { ldCheckNext = false; return ARC_CHECK_HEAD.concat(nowLine ? [nowLine] : [], ARC_CHECK_BODY, [ARC_CHECK_LD_LINE], verdict, ['</TASK>']).join('\n'); }
     return ARC_CHECK_HEAD.concat(nowLine ? [nowLine] : [], ARC_CHECK_BODY, verdict, ['</TASK>']).join('\n');
   }
   const ARC_CHECK_TASK = arcCheckTask(null); // 지금 턴 줄이 없는 꼴(지금 턴을 모를 때 · 화면 시험판의 지침 표식)
@@ -7145,6 +7308,13 @@
     const base = arcBaseOf(c.plan);
     // 10-25 결정 #1: 아크 점검도 로어북 전체 · 7c 결정 B13: c.recentCount = 정기 점검이 읽을 대화 수(없으면 설정의 최근 RP 대화 포함 수 · 직접 점검은 넘기지 않음)
     const ctx = await buildContextBlock({ rpMaster: true, arcText: c.arcText, env: c.env, cues: c.cues, recentCount: c.recentCount, turnBase: hookMode ? base : null, firstMessage: hookMode });
+    // v3.1.0 LD 연동 ④: 점검하는 채팅에서 LD가 켜져 있는지 읽어 깃발을 켬(바로 아래의 arcCheckTask가 읽고 끔 · 사이에 기다림 없음) · 읽지 못하면 지금 글 그대로
+    let ldForCheck = false;
+    try {
+      const envLd = c.env || state.env;
+      if (envLd && envLd.room) ldForCheck = (await ldStateFor(envLd.room, Number.isFinite(c.turnsNow) ? c.turnsNow : await chatTurnsNow(envLd), null)).live;
+    } catch (e) { ldForCheck = false; }
+    ldCheckNext = ldForCheck;
     const task = arcCheckTask(arcCheckNowLine(c.arcText, c.plan, c.turnsNow), hookMode ? { known: c.known || [] } : null);
     const raw = await callLLM([
       { role: 'system', content: persona },
@@ -9648,6 +9818,9 @@
     .ghMsgAd { flex-direction: column; align-items: flex-start; }
     .ghWho { font-size: 11.5px; font-weight: 700; color: var(--ghSub); margin: 0 0 4px 4px; letter-spacing: .5px; }
     .ghBubbleAd { max-width: 92%; background: var(--ghCard); border: 1px solid var(--ghBorder); border-radius: 4px 14px 14px 14px; padding: 12px 15px; font-size: 14px; line-height: 1.65; }
+    /* v3.1.0 좁은 화면 편집회의 가로 스크롤(11-28): 띄어쓰기 없이 이어진 긴 영문(키 이름 · 경로 · 변수 이름)이 말풍선 폭을 넘겨 대화 칸이 옆으로 밀림 → 말풍선 안에서 줄을 바꿈 */
+    .ghBubbleUser, .ghBubbleAd { overflow-wrap: anywhere; }
+    .ghBubbleWrap { min-width: 0; }
     .ghText + .ghText { margin-top: 8px; }
     .ghCode { position: relative; margin: 10px 0; border: 1px solid var(--ghBorder); border-radius: 10px; background: var(--ghCode); }
     .ghCode pre { padding: 8px 14px 12px; overflow-x: auto; font-size: 13px; line-height: 1.55; white-space: pre-wrap; word-break: break-word; font-family: Consolas, 'D2Coding', monospace; }
@@ -12211,6 +12384,8 @@
       const keys = await state.storage.keys();
       for (const k of keys) {
         if (scope === 'all' && k.indexOf(THREAD_PREFIX) === 0) { await state.storage.removeItem(k); continue; }
+        // v3.1.0 LD 연동: 지우는 채팅방의 켜짐 표시도 같이 지움(저장 키 표 밖의 키 · ACTIVE_PREFIX 주석)
+        if (k.indexOf(ACTIVE_PREFIX) === 0 && cleanupRoomMatch(scope, k.slice(ACTIVE_PREFIX.length))) { await state.storage.removeItem(k); continue; }
         for (const pfx of AUX_PREFIXES) {
           if (k.indexOf(pfx) === 0 && cleanupRoomMatch(scope, k.slice(pfx.length))) {
             await state.storage.removeItem(k);
@@ -12336,6 +12511,7 @@
     const keys = await state.storage.keys();
     for (const k of keys) {
       if (k.indexOf('ad_plugin:') !== 0 || k === BUNDLE_KEY || k === BUNDLE_META_KEY) continue;
+      if (k.indexOf(ACTIVE_PREFIX) === 0) continue; // v3.1.0 LD 연동: 켜짐 표시는 그 기기의 그 턴에 대한 표시라 넣어두기에 싣지 않음
       const v = await state.storage.getItem(k);
       if (v != null) items[k] = v;
     }
@@ -14013,6 +14189,10 @@
     // 7e: 요청마다 그 방의 점검 판정 기록을 함께 읽음(다른 아크의 기록이면 빈 기록 · arcStateFor) — 이미 한 복선 · 비밀 줄을 뺌
     const text = arcGuideText(parsed, countTurns(room.chat) - base, arcStateFor(await loadArcState(slot.room), plan), { stop, noInput: isEmptyInput(room.input) });
     if (!text) return '';
+    // v3.1.0 LD 연동 ①: 이 요청에서 LD가 켜져 있으면 LD 줄을 보탠 꼴로(같은 셈을 한 번 더 · LD가 없으면 아래의 지금 글)
+    if (await ldLiveForRequest(room)) {
+      return applyNames(arcGuideText(parsed, countTurns(room.chat) - base, arcStateFor(await loadArcState(slot.room), plan), { stop, noInput: isEmptyInput(room.input), ld: true }), slot.charName, await personaNameOf(room));
+    }
     return applyNames(text, slot.charName, await personaNameOf(room));
   }
   async function stepArcGuide(formated, room) {
@@ -14106,6 +14286,8 @@
   }
   async function stepOoc(formated, room) {
     const o = await oocOnce(room); // 11-14: 진행 가이드 단계가 이미 찾았으면 그 값(요청마다 한 번)
+    // v3.1.0 LD 연동 ②: LD가 켜진 요청이면 숨김 OOC 뒤에 한 줄을 덧붙임(겹칠 때 LD의 장면이 먼저 · 11-28 기획자님 「그 턴 선택을 살려」)
+    if (o && (await ldLiveForRequest(room))) return insertOoc(formated, o.memo, o.text + '\n' + CUE_OOC_LD);
     return o ? insertOoc(formated, o.memo, o.text) : formated;
   }
   const REQUEST_STEPS = [
@@ -14120,6 +14302,7 @@
       // 11-06 검토 반영: 이 요청의 방을 한 번 만들어 진행 가이드 · OOC 단계가 같이 씀(requestRoomOf · 받은 배열로 판별)
       let room = null;
       try { room = await requestRoomOf(formated); } catch (e) { room = null; }
+      if (room) room.formated = formated; // v3.1.0 LD 연동: 받은 배열에 LD의 머리가 이미 있는지 볼 수 있게(ldLiveForRequest)
       for (const step of REQUEST_STEPS) {
         try {
           const next = await step.run(cur, room);
@@ -14130,6 +14313,8 @@
       }
       // 11-10 인풋 도우미로 채팅에 넣은 글 살피기(단계 목록 밖 · 실패해도 요청을 막지 않음 · settleInputPut)
       if (room) { try { await settleInputPut(room); } catch (e) { console.warn('[AD] 인풋 도우미로 넣은 글 살피기 실패', e); } }
+      // v3.1.0 LD 연동: 이 요청에 무엇을 끼웠는지 켜짐 표시로 적음(단계 목록 밖 · 실패해도 요청을 막지 않음 · noteActiveForRequest)
+      if (room) { try { await noteActiveForRequest(room, cur); } catch (e) { console.warn('[AD] 켜짐 표시 적기 실패', e); } }
       // 11-06 검토 반영(결정 대조 7): AD에서 바로 보낸 입력의 본 채팅 요청이면 팝오버를 되살림(sendToChat이 켠 깃발)
       //   OOC 묶음을 저장한 뒤라 팝오버가 큐를 다시 읽어도 묶음이 남음 · 요청은 기다리지 않음(setTimeout)
       if (room && state.sendResurface) {
