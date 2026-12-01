@@ -1,7 +1,7 @@
 //@name AD_get_over_here
-//@display-name AD야 잠깐 와봐 v3.1.0
+//@display-name AD야 잠깐 와봐 v3.1.1
 //@api 3.0
-//@version 3.1.0
+//@version 3.1.1
 //@update-url https://raw.githubusercontent.com/ohohodeathwa/adgetoverhere/main/ad_get_over_here.js
 //@link https://github.com/ohohodeathwa/adgetoverhere Documentation
 
@@ -180,7 +180,7 @@
   const SETTING_ID = 'ad-plugin-setting';
   // v2.2.0 구간별 고정 제한(로어북 60,000자 · 장기기억 20,000자 · 변수 값 4,000자) 폐지 → 토큰 안전장치 하나로(기획자님 09-29)
   const FENCE = '```';
-  const AD_VERSION = '3.1.0';
+  const AD_VERSION = '3.1.1';
   // v2.3.0 AD 카드 연동(회의 기억) — 기획자님 09-30 확정(dev_notes 2.3.0 절):
   // 회의 응답마다 끝에 <meeting_memo> 한 줄(질문 요지 · 답 요지 · 마지막 말)을 받아 회의 목록 항목에 저장하고,
   // AD 카드의 본 모델 요청 때 모든 카드 · 모든 채팅을 통틀어 최근 N건을 <meeting_notes> 시스템 메시지로 끼운다. 카드 · 채팅에 쓰는 것 0.
@@ -863,6 +863,22 @@
   const PANEL_FORM_TEXT = ['story', 'turns', 'mood', 'ending', 'scenes', 'genre1Other', 'genre2Other'];
   function arcFormTyped(f) {
     return !!f && PANEL_FORM_TEXT.some((k) => String(f[k] || '').trim());
+  }
+  // v3.1.1 엔진이 켜지 않는 로어북 항목(12-01 기획자님 「이건 A로 가자」) — 카드 · 채팅 · 모듈 어디에 있든 같은 규칙.
+  //   ① 키 없음 + 「항상 활성화」 꺼짐 = 리스가 늘 건너뜀(lorebook.svelte.ts 「if(!alwaysActive && !key) continue」) ② 첫머리 장식 @@dont_activate = 리스가 늘 끔(같은 파일 forceState)
+  //   에셋메이드 · 라이트보드가 카드 · 채팅 로어북에 두는 저장분과 작업 지침이 이 꼴(제보 12-01). AD 호출의 자료 · 관계 탭 색인 · 떡밥 추가 스캔의 지문이 같이 씀. 로어북 탭의 보기와 고치기는 그대로.
+  //   장식 읽는 법 = 리스의 ccardlib decorator.parse와 같게: 글 첫머리부터 @@로 시작하는 줄을 차례로 · 낱말은 첫 빈칸 앞 · 켜고 끄는 장식이 둘이면 뒤의 것
+  function loreDormant(e) {
+    if (!e || e.mode === 'folder') return false;
+    if (e.alwaysActive !== true && !String(e.key || '').trim()) return true;
+    let off = false;
+    for (const raw of String(e.content || '').trim().split('\n')) {
+      const line = raw.trim();
+      if (line.slice(0, 2) !== '@@') break;
+      const word = line.slice(2).split(' ')[0];
+      if (word === 'dont_activate') off = true; else if (word === 'activate') off = false;
+    }
+    return off;
   }
   // 로어북 항목의 지문(이름 · 키 · 본문 · 항상 활성화) — 순서가 바뀌어도 같은 항목의 폼으로 되살리려고 번호 대신 씀
   function loreEntrySig(e) {
@@ -3755,9 +3771,9 @@
           const e = entries[i];
           if (!e) continue;
           if (!rpMaster && e.alwaysActive !== true) continue;
-          // 모듈의 「키 없음 + 상시 꺼짐」 항목 = 엔진이 RP 프롬프트에 절대 넣지 않는 모듈 내부 작업 지침(lorebook.svelte.ts:260)
-          // → RP 마스터가 보여 줄 대상 아님(깃헙 이슈 #1 · NPC Manager 지침 6항목 41,360자 · 기획자님 09-29). 카드 쪽은 작가 메모 · 편집 대상이라 유지
-          if (scopeOf(i) === 'module' && e.alwaysActive !== true && !String(e.key || '').trim()) continue;
+          // 엔진이 RP 프롬프트에 넣지 않는 항목 = RP 마스터가 보여 줄 대상 아님(깃헙 이슈 #1 · NPC Manager 지침 6항목 41,360자 · 기획자님 09-29)
+          // v3.1.1: 모듈에만 걸려 있던 것을 카드 · 채팅 로어북에도(12-01 기획자님 「이건 A로 가자」 · 규칙 = 위 loreDormant)
+          if (loreDormant(e)) continue;
           if (scopeOf(i) === 'module' && offIdent.has(loreIdent(e)) && !modName[loreIdent(e)]) continue;
           filtered.push({ e, scope: scopeOf(i) });
         }
@@ -3824,6 +3840,8 @@
         if (/^\$?npc-manager_/.test(k)) continue;
         // socialrisu 게시판 · 프로필 저장분($__sr:) = 정사가 아닌 부가요소(LBDATA 와 같은 성격) → 제외(기획자님 09-29)
         if (/^\$?__sr:/.test(k)) continue;
+        // v3.1.1 라이트보드 저장분(삽화 태그 기록 lb-xnai-stack · lb-xnai-history · 미니보드 · 미니톡 · 뉴스 · 백엔드 표시) = 정사가 아닌 부가요소 → 제외(12-01)
+        if (/^\$?(__)?(lb-|lightboard\.)/.test(k)) continue;
         parts.push({ slot: 'ss', i: pool.ss.length });
         pool.ss.push('- ' + k + ' = ' + String(v));
       }
@@ -6410,7 +6428,7 @@
     try {
       const char = await api.getCharacter();
       const entries = await api.getCurrentLorebookEntries();
-      const lore = (Array.isArray(entries) ? entries : []).filter((e) => e && e.content).map(loreIdent).join('\u0002');
+      const lore = (Array.isArray(entries) ? entries : []).filter((e) => e && e.content && !loreDormant(e)).map(loreIdent).join('\u0002');
       // 11-11 검토 반영: AD 설정의 「모듈 참조」로 끈 모듈이 있으면 그 목록도 지문에 넣음(끄고 켜면 스캔이 읽는 자료가 달라져서 「추가 스캔」이 다시 눌려야 함)
       //   끈 모듈이 없으면 전과 같은 지문(이미 저장된 지문과 그대로 견줌)
       const off = state.settings.moduleOff || {};
@@ -6639,6 +6657,7 @@
       if (!e || e.mode === 'folder') return;
       const scope = scopeOf(i);
       if (scope === 'module' && offIdent.has(loreIdent(e)) && !onIdent.has(loreIdent(e))) return;
+      if (loreDormant(e)) return; // v3.1.1 AD가 읽지 않는 항목
       const name = String(e.comment || '').trim();
       if (name.indexOf(REL_ENTRY_HEAD) === 0) return;
       list.push({ scope, name, path: e.folder ? pathOf(scope, e.folder) : '', keys: relSplitKeys(e) });
@@ -11588,6 +11607,7 @@
       + '<ul class="ghSetList">'
       // 11-06 결정 #20(이름 · 설명 두 줄) + 11-10 기획자님 결정(첫 줄에 비활성의 뜻을 괄호로 · 둘째 줄 「스토리 아크」)
       + '<li>켜면 이 셋도 비활성 로어북(「항상 활성화」가 꺼진 항목)까지 읽어요. 입력 토큰이 커지고, 답에 스포일러가 섞일 수 있어요.</li>'
+      + '<li>활성화 키가 없고 「항상 활성화」도 꺼진 항목은 읽지 않아요. 로어북 탭에서는 그대로 보여요.</li>'
       + '<li>나머지 기능(스토리 아크 · 큐시트 · 점검 등)은 이 설정과 상관없이 늘 비활성까지 읽어요.</li>'
       + '</ul></div>'
       // 11-12 기획자님 결정(이름과 설명 = 주신 글 · 탭 이름 「미등장 떡밥」과 설정 이름 「정기 점검」의 표기만 화면의 이름에 맞춤): 값을 세는 방식은 그대로(입력 하나 · 출력 하나를 각각 셈)
