@@ -1,7 +1,7 @@
 //@name AD_get_over_here
-//@display-name AD야 잠깐 와봐 v3.1.1
+//@display-name AD야 잠깐 와봐 v3.2.0
 //@api 3.0
-//@version 3.1.1
+//@version 3.2.0
 //@update-url https://raw.githubusercontent.com/ohohodeathwa/adgetoverhere/main/ad_get_over_here.js
 //@link https://github.com/ohohodeathwa/adgetoverhere Documentation
 
@@ -180,7 +180,7 @@
   const SETTING_ID = 'ad-plugin-setting';
   // v2.2.0 구간별 고정 제한(로어북 60,000자 · 장기기억 20,000자 · 변수 값 4,000자) 폐지 → 토큰 안전장치 하나로(기획자님 09-29)
   const FENCE = '```';
-  const AD_VERSION = '3.1.1';
+  const AD_VERSION = '3.2.0';
   // v2.3.0 AD 카드 연동(회의 기억) — 기획자님 09-30 확정(dev_notes 2.3.0 절):
   // 회의 응답마다 끝에 <meeting_memo> 한 줄(질문 요지 · 답 요지 · 마지막 말)을 받아 회의 목록 항목에 저장하고,
   // AD 카드의 본 모델 요청 때 모든 카드 · 모든 채팅을 통틀어 최근 N건을 <meeting_notes> 시스템 메시지로 끼운다. 카드 · 채팅에 쓰는 것 0.
@@ -221,6 +221,7 @@
     recentCount: 10,
     tokenGuard: true,   // v2.2.0 토큰 안전장치(켬 = tokenMax 넘으면 이야기와 먼 쪽부터 자름 · 끔 = 자르지 않음)
     tokenMax: 200000,
+    varOpen: {},        // v3.2.0 2단계 「채팅 변수」 메뉴에서 사용자가 연 변수 — { 카드 id(chaId): [변수 이름 …] } (카드별 기억 · 같은 카드의 다른 채팅에서도 열림)
     moduleOff: {},      // v2.2.0 모듈 참조 설정 — { 모듈 id: true } = AD가 그 모듈 로어북을 읽지 않음(모듈마다 기억 · 켜는 자리와 무관)
     personaOverride: '',
     theme: 'light',
@@ -612,6 +613,9 @@
     pairBusyTok: 0,     // 그 호출 번호(바쁨은 이 번호의 호출이 끝날 때만 풂)
     advOpen: false,
     activeModules: null,   // v2.2.0 설정 화면용 켜진 모듈 목록(설정에 들어갈 때 새로 읽음)
+    varView: null,         // v3.2.0 2단계 「채팅 변수」 화면에 보일 판정(화면을 열 때 지금 채팅을 새로 판정 · { room, chaId, total, read, skipped } 또는 { err: true })
+    varReport: null,       // v3.2.0 마지막 AD 호출의 채팅 변수 판정(읽은 변수마다 토큰 안전장치가 잘랐는지 cut · 편집회의 토큰 줄의 「뺀 변수 K개」)
+    varsFrom: null,        // v3.2.0 「채팅 변수」 화면을 연 자리(설정 · 편집회의) — 「← 돌아가기」가 돌아갈 화면
     draftInput: '',
     titleEditing: false,
     inflight: null, // 진행 중 회의 스레드의 정본 객체 (패널 재열기 대비)
@@ -3547,7 +3551,8 @@
       if (!hit) continue;
       seen.add(m.id);
       const lore = Array.isArray(m.lorebook) ? m.lorebook : [];
-      list.push({ id: m.id, name: m.name || '(이름 없는 모듈)', where: hit.join(' · '), lore, loreCount: lore.filter((e) => e && e.mode !== 'folder' && e.content).length });
+      // v3.2.0 1단계: 트리거 칸도 넘김(채팅 변수 선언 「@ad-vars:」를 읽음 · 아래 AD_VARS 구역)
+      list.push({ id: m.id, name: m.name || '(이름 없는 모듈)', where: hit.join(' · '), lore, loreCount: lore.filter((e) => e && e.mode !== 'folder' && e.content).length, trigger: Array.isArray(m.trigger) ? m.trigger : [] });
     }
     return list;
   }
@@ -3615,6 +3620,388 @@
     return '- [' + (u.type || 'memory') + '] ' + (u.name ? u.name + ': ' : '') + u.content;
   }
 
+  // ==AD_DUSK_BEGIN==
+  // ── v3.2.0 4단계 더스크 아틀리에 기억 읽기(12-02 설계 2판 · 기획자님 12-01 「단 '개발자가 제공한 방법으로만' 해야함」 · 「API키를 우리가 무심결에 읽을 가능성이 없어야 함」) ──
+  //   개발자가 제공한 방법 = 연동 문서(docs/interop/dusk-api.md)의 키 방식. 리스 공용 저장소(pluginStorage)의 키 셋만 씀:
+  //     da_interop:dusk(읽기 · Dusk가 적는 메서드 목록 · 있으면 Dusk가 켜진 것) · da_interop:call:<AD id>(쓰기 · { rev, method, params, at }) · da_interop:reply:<AD id>(읽기 · { rev, ok, result, error, at })
+  //   공용 저장소의 키 목록을 훑지 않음 · 부르는 메서드 = memory.block 하나(읽기 메서드 · 다음 요청에 들어갈 기억 블록 { text, manifest }) · 답에서는 text 칸만 씀
+  //   키는 지우지 않음(공식 연동 코드 createDuskClient와 같음 · Dusk 2.3.3은 부르는 쪽 번호를 기억해, 키를 지워 번호가 처음으로 돌아가면 다음 부르기를 건너뜀)
+  //   처음 부를 때 Dusk가 리스 화면에 허용을 물음 · 기다리는 시간 안에 답이 없으면 이번 자료에는 넣지 않고 1분 동안 다시 부르지 않음
+  //   Dusk가 보는 채팅 = 리스 화면에 열린 채팅 → 자료를 만드는 채팅이 그 채팅일 때만 부름(아래 duskSameChat · 정기 점검처럼 다른 채팅의 자료면 부르지 않음)
+  const DUSK_INFO_KEY = 'da_interop:dusk';
+  const DUSK_CALL_KEY = 'da_interop:call:';
+  const DUSK_REPLY_KEY = 'da_interop:reply:';
+  const DUSK_ID = 'ad-get-over-here';   // 부르는 쪽 id(Dusk의 꼴 /^[a-z0-9][a-z0-9._-]{1,63}$/ · 처음 부를 때 허용 물음에 보임)
+  const DUSK_METHOD = 'memory.block';
+  const DUSK_WAIT_MS = 8000;            // Dusk는 요청이 있으면 1초, 없으면 5초까지 간격을 두고 봄(연동 문서)
+  const DUSK_STEP_MS = 300;             // 답 키를 다시 보는 간격(공식 연동 코드의 기본값)
+  const DUSK_QUIET_MS = 60000;
+  let duskChain = Promise.resolve();    // AD 안의 부르기를 하나씩(같은 id의 앞 부르기를 밀어내지 않게)
+  let duskQuietUntil = 0;
+  async function duskGet(ps, key) {
+    try { const v = await ps.getItem(key); return (v == null || v === '') ? null : (typeof v === 'string' ? JSON.parse(v) : v); } catch (e) { return null; }
+  }
+  function duskLinesOf(result) {
+    const text = (result && typeof result.text === 'string') ? result.text : '';
+    return text.split('\n').map((l) => l.replace(/\s+$/, '')).filter((l) => l.trim());
+  }
+  async function duskMemoryOnce() {
+    const ps = api && api.pluginStorage;
+    if (!ps || typeof ps.getItem !== 'function' || typeof ps.setItem !== 'function') return [];
+    if (Date.now() < duskQuietUntil) return [];
+    const info = await duskGet(ps, DUSK_INFO_KEY);
+    const methods = (info && Array.isArray(info.methods)) ? info.methods : [];
+    if (!methods.some((m) => (m && typeof m === 'object' ? m.name : m) === DUSK_METHOD)) return [];
+    const lastCall = await duskGet(ps, DUSK_CALL_KEY + DUSK_ID);
+    const lastReply = await duskGet(ps, DUSK_REPLY_KEY + DUSK_ID);
+    const rev = Math.max(Number(lastCall && lastCall.rev) || 0, Number(lastReply && lastReply.rev) || 0) + 1;
+    await ps.setItem(DUSK_CALL_KEY + DUSK_ID, JSON.stringify({ rev, method: DUSK_METHOD, params: null, at: Date.now() }));
+    const end = Date.now() + DUSK_WAIT_MS;
+    while (Date.now() < end) {
+      const r = await duskGet(ps, DUSK_REPLY_KEY + DUSK_ID);
+      if (r && Number(r.rev) >= rev) {
+        if (Number(r.rev) !== rev || !r.ok) { console.warn('[AD] 더스크 기억을 읽지 못함: 이번 자료에는 넣지 않습니다.', r.error || 'superseded'); return []; }
+        return duskLinesOf(r.result);
+      }
+      await new Promise((res) => setTimeout(res, DUSK_STEP_MS));
+    }
+    duskQuietUntil = Date.now() + DUSK_QUIET_MS;
+    console.warn('[AD] 더스크가 기다리는 시간 안에 답하지 않음(허용 확인 전이거나 꺼져 있음): 이번 자료에는 넣지 않고 1분 동안 다시 부르지 않습니다.');
+    return [];
+  }
+  // 한 번에 하나씩 부르고, 실패는 빈 목록으로(자료 만들기를 막지 않음)
+  function duskMemoryLines() {
+    const run = duskChain.then(() => duskMemoryOnce(), () => duskMemoryOnce());
+    duskChain = run.catch(() => []);
+    return run.catch((e) => { console.warn('[AD] 더스크 기억을 읽지 못함: 이번 자료에는 넣지 않습니다.', e); return []; });
+  }
+  async function duskSameChat(env) {
+    try {
+      return !!env && (await api.getCurrentCharacterIndex()) === env.charIdx && (await api.getCurrentChatIndex()) === env.chatIdx;
+    } catch (e) { return false; }
+  }
+  // ==AD_DUSK_END==
+
+  // ==AD_VARS_BEGIN==
+  // v3.2.0 1단계 채팅 변수 판정(12-02 설계 2판 · 상세 = 조연출 dev_notes.md 「v3.2.0 설계」 절)
+  //   원칙 1 = 출처를 아는 변수는 읽음: 지금 카드가 쓰는 변수 · 기획자님 산출물의 변수(아래 기본 목록) · 선언한 모듈의 변수 · 사용자가 연 변수
+  //   원칙 2 = 출처를 모르는 변수는 작은 것(100자 이하)을 읽음 · 안쪽 안전핀 = `__`로 시작하는 것은 원칙 2로 읽지 않음 · 모두 합쳐 30개나 2,000자를 넘으면 짧은 것부터 읽고 넘는 몫은 메뉴로
+  //   원칙 3 = 읽지 않은 변수는 「채팅 변수」 메뉴에 모두 보임(2단계 · 이 구역은 뺀 목록과 까닭을 만듦)
+  //   안전장치 = 알려진 플러그인 변수는 처음부터 읽지 않음 · 한 변수가 2만 자를 넘으면 메뉴로(둘 다 사용자가 연 변수는 읽음)
+  //   선언 = 트리거 스크립트 칸의 주석 「@ad-vars: 접두사_, 이름」(Lua 칸 · 블록 모드의 주석 블록 v2Comment · 앞의 `--`는 있어도 없어도 같음 · 12-02 밤 말씀)
+  //   모듈 참조 설정에서 끈 모듈의 선언은 닫힘
+  // 이 구역에는 바깥 상태를 쓰지 않는 상수와 함수를 둔다(조연출 tests/test_v320_vars.mjs가 표식 사이를 꺼내 시험함)
+  // 알려진 플러그인 변수(정사가 아닌 부가요소): NPC Manager 내부 저장분(npc-manager_ · 깃헙 이슈 #1 · 09-29) · socialrisu 게시판과 프로필(__sr: · 09-29)
+  //   · 라이트보드 삽화 태그 기록 · 미니보드 · 미니톡 · 뉴스(lb- · __lb- · lightboard. · 3.1.1 · 12-01) · GigaTrans(__gt_) · 유미 트랜스(__yumi_tr.)
+  const AD_VARS_KNOWN_PLUGIN = /^(npc-manager_|__sr:|(__)?lb-|(__)?lightboard\.|__gt_|__yumi_tr\.)/;
+  const AD_VARS_SMALL = 100;          // 원칙 2의 작은 변수(자)
+  const AD_VARS_SMALL_COUNT = 30;     // 원칙 2로 읽는 변수 수
+  const AD_VARS_SMALL_TOTAL = 2000;   // 원칙 2로 읽는 값의 합(자)
+  const AD_VARS_HUGE = 20000;         // 안전장치 둘(자)
+  // 기본 목록 = 기획자님 산출물(데이트 서포트 모듈봇 · 카드 · 사기약방) 마지막 빌드 40개에서 뽑은 이름 311(겹침 뺌)과 앞부분 63
+  //   앞부분 = 이름의 첫 마디 · Lua에서 이름을 조립하는 앞부분 · 설계 2판의 me_ dc_ dr_ sgy_ tl0_ (원본 = 조연출 tests/fixtures/product_vars.json)
+  const AD_VARS_DEFAULT_NAMES = ["...","ad_fm","ad_trivia_view","alcohol","allergy","arr_n","bc_fm","beacon_darkwinter","beacon_grandport","beacon_hamelin","beacon_javafall","beacon_noose","beacon_portlouisfall","beacon_reunionfall","beacon_tamatave","bed_type","broke_jihwan","broke_jisoo","broke_narae","broke_seoyeon","broke_yoonseul","broke_yuna","ceasefire","credencia_rescued","cur_day","cur_event","cur_time","cw_fm","cw_input_injected","cw_lw","cw_pick_lw","cw_pick_uw","cw_pop_open","cw_prev_lw","cw_prev_uw","cw_uw","dir_jihwan","dir_jisoo","dir_narae","dir_seoyeon","dir_yoonseul","dir_yuna","dk_fm","dk_lang","electric","era","event_day","event_type","exposure_counters","exposure_level","fate_grenville","fired_diamond","fired_jet","fired_oil","heroine","house_score_text","ilv_fm","ilv_state","kk_fm","kk_lang","krd_map_open","lm_fm","loc_big","love_jihwan","love_jisoo","love_narae","love_seoyeon","love_yoonseul","love_yuna","map","map_marker","map_pending","maplbl_*","maplbl_friendly","maplbl_hostile","maplbl_neutral","married","me_days","me_err","me_mapkey","me_menu_head","me_menu_map","me_menu_txt","me_now","me_open","me_prod","me_recm_$1","me_sa","me_sb","me_sc","me_seen","me_trip","me_v4","me_v5","me_v6","me_va","me_vb","meas_led","menu_response","mode","nagi_affection_stage","nagi_couple","nagi_couple_emoji","nights","nsfw_mode","nsfw_mode_name","nsfw_rule_label","op_fm","outing_bento","outing_choice","outing_destination","outing_return_time","outside","pc_a_backdrop","pc_a_backdrop_etc","pc_a_career","pc_a_career_etc","pc_a_directing","pc_a_directing_etc","pc_a_distance","pc_a_distance_etc","pc_a_eroticism","pc_a_eroticism_etc","pc_a_framing","pc_a_framing_etc","pc_a_gaze","pc_a_gear","pc_a_gear_etc","pc_a_lighting","pc_a_lighting_etc","pc_a_retouch","pc_a_retouch_etc","pc_a_shooting","pc_a_shooting_etc","pc_a_sns","pc_a_sns_etc","pc_a_studio","pc_a_studio_etc","pc_a_theme","pc_a_theme_etc","pc_contact","pc_contact_etc","pc_done","pc_gender","pc_identity","pc_m_acceptance","pc_m_acceptance_etc","pc_m_affiliation","pc_m_affiliation_etc","pc_m_emergence","pc_m_emergence_etc","pc_m_eroticism","pc_m_eroticism_etc","pc_m_known","pc_m_signature","pc_m_sought","pc_m_sought_etc","pc_m_toclient","pc_m_towriter","pc_page","pc_persona","pc_place","pc_place_etc","pc_role","pc_rtab","pc_ship","pc_step","pc_work","pc_work_etc","pending_shot","port_$1","port_batavia","port_bombay","port_calcutta","port_capetown","port_goa","port_madagascar","port_madras","port_mocha","port_muscat","port_portlouis","port_reunion","port_trincomalee","port_zanzibar","ps_hook","ps_open","qm_endgame","qm_menu_text","qm_reign","qm_started","qm_ver_b","qm_ver_d","qm_ver_o","regular_tier_name","rel_jihwan","rel_jisoo","rel_narae","rel_seoyeon","rel_yoonseul","rel_yuna","req_tick","retro_done","retro_fix","retro_meas","rm_brief","rm_exit","rm_fm","rm_gender","rm_label","rm_lock","rm_move","rm_prev_now","rm_room_no","rm_started","rm_type","rng","saju_open","saju_txt","scenario_type","scene","school_year","sgy_fm","sgy_lang","sgy_pending_mode","sgy_pending_send","spot_lost","st_btn","st_fm","st_pending_send","st_phase","sui_affection_stage","sui_couple","sui_couple_emoji","target","time_hour","time_minute","timetable_full_html","timetable_today_html","tl_fm_text","tl_free","tl_on","tl_pick","track_n","trophy_c1","trophy_c10","trophy_c11","trophy_c12","trophy_c2","trophy_c3","trophy_c4","trophy_c5","trophy_c6","trophy_c7","trophy_c8","trophy_c9","trophy_count","trophy_has1","trophy_has10","trophy_has11","trophy_has12","trophy_has2","trophy_has3","trophy_has4","trophy_has5","trophy_has6","trophy_has7","trophy_has8","trophy_has9","trophy_more","trophy_ov1","trophy_ov10","trophy_ov11","trophy_ov12","trophy_ov2","trophy_ov3","trophy_ov4","trophy_ov5","trophy_ov6","trophy_ov7","trophy_ov8","trophy_ov9","trophy_s1","trophy_s10","trophy_s11","trophy_s12","trophy_s2","trophy_s3","trophy_s4","trophy_s5","trophy_s6","trophy_s7","trophy_s8","trophy_s9","trophy_sN","trophy_t1","trophy_t10","trophy_t11","trophy_t12","trophy_t2","trophy_t3","trophy_t4","trophy_t5","trophy_t6","trophy_t7","trophy_t8","trophy_t9","vehicle","visit_month","weekday","yashoku_choice","yashoku_menu"];
+  const AD_VARS_DEFAULT_PREFIXES = ["ad_","arr_","bc_","beacon_","bed_","broke_","credencia_","cur_","cw_","dc_","dir_","dk_","dr_","event_","exposure_","fate_","fired_","house_","ilv_","kk_","krd_","lm_","loc_","love_","map_","maplbl_","me_","meas_","menu_","nagi_","nsfw_","op_","outing_","pc_","pending_","port_","ps_","qm_","regular_","rel_","req_","retro_","rm_","saju_","scenario_","school_","sgy_","spot_","st_","sui_","time_","timetable_","tl0_","tl_","track_","trophy_","trophy_c","trophy_has","trophy_ov","trophy_s","trophy_t","visit_","yashoku_"];
+  const AD_VARS_DEFAULT_SET = new Set(AD_VARS_DEFAULT_NAMES);
+  const AD_VARS_SEPS = '_.:-';
+  const AD_VARS_WORD = /[A-Za-z0-9_\-]/; // 낱말 글자(배경 HTML의 CSS 이름 hud-bar 속 hud 같은 것을 변수로 세지 않게 `-`도 넣음)
+
+  // 「@ad-vars: …」 → { names, prefixes } · 쉼표나 빈칸으로 나눔 · `_`로 끝나고 밑줄을 포함해 3자 이상이면 앞부분 · 나머지는 이름 그대로
+  function ssVarsParseDecl(text) {
+    const names = [];
+    const prefixes = [];
+    const re = /@ad-vars\s*:([^\n\r]*)/gi;
+    let m;
+    while ((m = re.exec(String(text || '')))) {
+      for (let tok of m[1].split(/[,\s]+/)) {
+        tok = tok.replace(/^[`'"]+/, '').replace(/[`'"]+$/, '').replace(/\]\]$/, '').trim();
+        if (!tok || /^-+$/.test(tok)) continue;
+        if (tok.charAt(tok.length - 1) === '_') { if (tok.length >= 3 && prefixes.indexOf(tok) < 0) prefixes.push(tok); }
+        else if (names.indexOf(tok) < 0) names.push(tok);
+      }
+    }
+    return { names, prefixes };
+  }
+
+  // 트리거 목록 → 선언과 상태 함수 이름을 찾을 글(Lua 칸 · 옛 코드 칸의 코드 · 블록 모드 주석 블록의 글)
+  function ssVarsTriggerText(trigs) {
+    const out = [];
+    for (const t of Array.isArray(trigs) ? trigs : []) {
+      for (const ef of (t && Array.isArray(t.effect)) ? t.effect : []) {
+        if (!ef) continue;
+        if ((ef.type === 'triggerlua' || ef.type === 'triggercode') && typeof ef.code === 'string') out.push(ef.code);
+        else if (ef.type === 'v2Comment' && typeof ef.value === 'string') out.push(ef.value);
+      }
+    }
+    return out.join('\n');
+  }
+
+  // 객체 · 배열 안의 문자열 값을 모음 — 칸 이름("content" · "type" · "key" …)은 넣지 않고, 갈래를 적는 칸(type · mode · flag · id)의 값도 넣지 않음
+  //   (칸 이름이나 start · manual · editdisplay 같은 갈래 이름이 같은 이름의 채팅 변수를 카드 변수로 읽게 하지 않으려고 · 블록 트리거의 변수 이름은 값이라 그대로 잡힘)
+  const SS_VARS_SKIP_KEYS = new Set(['type', 'mode', 'flag', 'id']);
+  function ssVarsStrings(v, out, depth) {
+    if (v == null || depth > 12) return out;
+    if (typeof v === 'string') { out.push(v); return out; }
+    if (Array.isArray(v)) { for (const x of v) ssVarsStrings(x, out, depth + 1); return out; }
+    if (typeof v === 'object') { for (const k of Object.keys(v)) if (!SS_VARS_SKIP_KEYS.has(k)) ssVarsStrings(v[k], out, depth + 1); }
+    return out;
+  }
+
+  // 카드 본체 글(원칙 1의 「지금 카드가 쓰는 변수」를 찾는 곳) = 설명 · 글로벌 노트 · 첫 메시지 · 카드 로어북 · 카드 정규식 · 카드 트리거 · 기본 변수
+  //   + 같은 카드가 변수를 쓰는 다른 칸(시스템 프롬프트 · 기록 뒤 지시문 · 예시 대화 · 배경 HTML · 가상 스크립트)
+  function ssVarsCardText(char) {
+    if (!char) return '';
+    const s = (v) => (typeof v === 'string' ? v : '');
+    const j = (v) => ssVarsStrings(v, [], 0).join('\n');
+    return [s(char.desc), s(char.replaceGlobalNote), s(char.postHistoryInstructions), s(char.systemPrompt), s(char.firstMessage),
+      j(char.alternateGreetings), s(char.exampleMessage), j(char.globalLore), j(char.customscript), j(char.triggerscript),
+      s(char.virtualscript), s(char.defaultVariables), s(char.backgroundHTML)].join('\n');
+  }
+
+  // 카드 Lua의 상태 함수 이름(getState · setState · setStateChanged의 둘째 인자) — 엔진은 채팅 변수 「__이름」으로 저장(리스 scriptings.ts 1329 ~ 1343행)
+  function ssVarsStateNames(luaText) {
+    const out = new Set();
+    const re = /\b(?:get|set)State(?:Changed)?\s*\(\s*[^,()]+,\s*(["'])([^"'\n]+)\1/g;
+    let m;
+    while ((m = re.exec(String(luaText || '')))) out.add(m[2]);
+    return out;
+  }
+
+  // 이름이 글에 낱말로 있는지(앞뒤가 영문 · 숫자 · `_` · `-`가 아닌 자리 · 더 긴 낱말 속에 섞인 것은 세지 않음)
+  function ssVarsHas(text, name) {
+    if (!text || !name) return false;
+    let at = text.indexOf(name);
+    while (at >= 0) {
+      const a = at > 0 ? text.charAt(at - 1) : '';
+      const b = text.charAt(at + name.length);
+      if (!(a && AD_VARS_WORD.test(a)) && !(b && AD_VARS_WORD.test(b))) return true;
+      at = text.indexOf(name, at + 1);
+    }
+    return false;
+  }
+
+  // 이름의 앞 조각(마지막 `_ . : -`까지)
+  function ssVarsPiece(name) {
+    let idx = -1;
+    for (const c of AD_VARS_SEPS) idx = Math.max(idx, name.lastIndexOf(c));
+    return idx >= 0 ? name.slice(0, idx + 1) : '';
+  }
+
+  // 변수 하나의 출처 → 'card' | 'declared' | 'default' | ''
+  //   card = 카드 본체에 이름이 낱말로 있음 · 앞 조각(3자 이상)이 따옴표 바로 뒤에 있음 · `__이름`의 이름이 카드 Lua 상태 함수 이름과 같음
+  function ssVarsSourceOf(name, ctx) {
+    const body = ctx.body || '';
+    if (ssVarsHas(body, name)) return 'card';
+    const piece = ssVarsPiece(name);
+    if (piece.length >= 3 && (body.indexOf('"' + piece) >= 0 || body.indexOf("'" + piece) >= 0 || body.indexOf('`' + piece) >= 0)) return 'card';
+    // 상태 함수 변수(__이름)는 `__`를 뗀 이름으로도 카드 Lua · 선언 · 기본 목록과 맞댐(상태 함수에는 `__` 없이 이름을 적기 때문)
+    const bare = name.indexOf('__') === 0 ? name.slice(2) : '';
+    if (bare && ctx.stateNames && ctx.stateNames.has(bare)) return 'card';
+    const hasPre = (list) => list.some((p) => name.indexOf(p) === 0 || (bare && bare.indexOf(p) === 0));
+    if ((ctx.declNames && (ctx.declNames.has(name) || (bare && ctx.declNames.has(bare)))) || hasPre(ctx.declPrefixes || [])) return 'declared';
+    if (AD_VARS_DEFAULT_SET.has(name) || (bare && AD_VARS_DEFAULT_SET.has(bare)) || hasPre(AD_VARS_DEFAULT_PREFIXES)) return 'default';
+    return '';
+  }
+
+  // 판정에 쓰는 자료 → ctx
+  //   chars = 지금 카드(그룹 채팅은 5단계에서 참여 카드를 모두) · modules = 켜진 모듈(activeModuleList · trigger 칸 포함)
+  //   off = 모듈 참조 설정({ 모듈 id: true } = 끈 모듈 · 선언도 닫힘) · opened = 사용자가 연 변수 이름(2단계 메뉴)
+  function ssVarsBuildCtx(chars, modules, off, opened) {
+    const list = (Array.isArray(chars) ? chars : [chars]).filter(Boolean);
+    const body = list.map(ssVarsCardText).join('\n');
+    const luaText = list.map((c) => ssVarsTriggerText(c.triggerscript)).join('\n');
+    const declNames = new Set();
+    const declPrefixes = [];
+    const take = (txt) => {
+      const d = ssVarsParseDecl(txt);
+      d.names.forEach((n) => declNames.add(n));
+      d.prefixes.forEach((p) => { if (declPrefixes.indexOf(p) < 0) declPrefixes.push(p); });
+    };
+    take(luaText); // 카드도 같은 주석으로 선언할 수 있음(변수 이름을 코드에서 조립하는 카드)
+    for (const m of Array.isArray(modules) ? modules : []) {
+      if (!m || (off && off[m.id])) continue;
+      take(ssVarsTriggerText(m.trigger));
+    }
+    return { body, stateNames: ssVarsStateNames(luaText), declNames, declPrefixes, opened: opened instanceof Set ? opened : new Set(opened || []) };
+  }
+
+  // 채팅 변수 판정 → { read: [{ idx, key, name, val, why }], skipped: [{ idx, key, name, len, val, why }] } · 둘 다 원래 차례
+  //   why(read) = opened(사용자가 연 변수) · card · declared · default · small(원칙 2)
+  //   why(skipped) = plugin(알려진 플러그인 변수) · huge(2만 자 넘음) · unknown(출처를 모르는 큰 변수 · 출처를 모르는 `__` 변수) · small-over(원칙 2의 수 · 합을 넘음)
+  function ssVarsClassify(ss, ctx) {
+    const read = [];
+    const skipped = [];
+    const small = [];
+    const opened = (ctx && ctx.opened) || new Set();
+    let i = 0;
+    for (const [key, v] of Object.entries(ss || {})) {
+      const idx = i++;
+      const name = key.charAt(0) === '$' ? key.slice(1) : key;
+      const val = String(v);
+      const len = val.length;
+      if (opened.has(name)) { read.push({ idx, key, name, val, why: 'opened' }); continue; }
+      if (AD_VARS_KNOWN_PLUGIN.test(name)) { skipped.push({ idx, key, name, len, val, why: 'plugin' }); continue; }
+      if (len > AD_VARS_HUGE) { skipped.push({ idx, key, name, len, val, why: 'huge' }); continue; }
+      const src = ssVarsSourceOf(name, ctx || {});
+      if (src) { read.push({ idx, key, name, val, why: src }); continue; }
+      if (name.indexOf('__') !== 0 && len <= AD_VARS_SMALL) small.push({ idx, key, name, len, val });
+      else skipped.push({ idx, key, name, len, val, why: 'unknown' });
+    }
+    small.sort((a, b) => (a.len - b.len) || (a.idx - b.idx));
+    let n = 0;
+    let total = 0;
+    for (const c of small) {
+      if (n < AD_VARS_SMALL_COUNT && total + c.len <= AD_VARS_SMALL_TOTAL) { n++; total += c.len; read.push({ idx: c.idx, key: c.key, name: c.name, val: c.val, why: 'small' }); }
+      else skipped.push({ idx: c.idx, key: c.key, name: c.name, len: c.len, val: c.val, why: 'small-over' });
+    }
+    read.sort((a, b) => a.idx - b.idx);
+    skipped.sort((a, b) => a.idx - b.idx);
+    return { read, skipped };
+  }
+  // ==AD_VARS_END==
+
+  // ==AD_GROUP_BEGIN==
+  // ---- v3.2.0 5단계 그룹 채팅(12-02 설계 2판 「참여한 카드의 본체를 모두 합쳐서 봄」 · 말씀 「합쳐서 만들기」 = 「그룹 채팅은 참여한 카드 모두의 본체를 합쳐 화이트리스트를 만들까요?」의 답) ----
+  //   리스의 그룹 채팅 = 종류가 group인 카드 하나(characters = 참여 카드 chaId 목록 · 그룹 카드에는 카드 설명 · 트리거 칸이 없음) · 차례마다 참여 카드가 자기 카드 글로 답함(리스 index.svelte.ts 295 ~ 335행)
+  //   플러그인 API는 카드를 번호로만 읽음(getCharacterFromIndex = 카드 하나를 채팅까지 통째로 복사) → 번호를 차례로 읽어 chaId를 맞추고, 맞춘 번호를 기억해 다음에는 그 번호만 읽음
+  //   기억한 번호의 카드가 달라졌으면(카드를 지우거나 옮김) 다시 찾음 · 목록에 없는 참여 카드(지운 카드)는 다시 찾을 일이 생길 때까지 찾지 않음
+  const GROUP_SCAN_MAX = 2000;          // 번호로 찾을 때 읽는 카드 수의 끝
+  const groupSlotCache = new Map();     // 참여 카드 chaId → 카드 번호(-1 = 목록에 없음) · 이번 세션
+  async function groupMembersOf(char) {
+    if (!char || char.type !== 'group' || !Array.isArray(char.characters) || !char.characters.length) return [];
+    if (!api || typeof api.getCharacterFromIndex !== 'function') return [];
+    const want = char.characters.map(String);
+    const found = new Map();
+    let stale = false;
+    for (const id of want) {
+      const at = groupSlotCache.get(id);
+      if (at == null || at < 0) continue;
+      let c = null;
+      try { c = await api.getCharacterFromIndex(at); } catch (e) { c = null; }
+      if (c && c.type !== 'group' && String(c.chaId) === id) found.set(id, c);
+      else { groupSlotCache.delete(id); stale = true; }
+    }
+    const need = want.filter((id) => !found.has(id) && (stale || groupSlotCache.get(id) !== -1));
+    if (need.length) {
+      let reachedEnd = false; // 목록 끝까지 읽었을 때만 「목록에 없음」으로 기억(읽다가 오류가 나면 다음 호출에서 다시 찾음)
+      for (let i = 0; i < GROUP_SCAN_MAX && need.some((id) => !found.has(id)); i++) {
+        let c = null;
+        try { c = await api.getCharacterFromIndex(i); } catch (e) { break; }
+        if (!c) { reachedEnd = true; break; }
+        const id = String(c.chaId);
+        if (c.type !== 'group' && want.indexOf(id) >= 0 && !found.has(id)) { found.set(id, c); groupSlotCache.set(id, i); }
+      }
+      if (reachedEnd) for (const id of need) if (!found.has(id)) groupSlotCache.set(id, -1);
+    }
+    return want.map((id) => found.get(id)).filter(Boolean);
+  }
+  // ==AD_GROUP_END==
+
+  // ---- v3.2.0 2단계 「채팅 변수」 메뉴(설정 → 채팅 변수 · 12-02 설계 2판 「2단 메뉴」 표) ----
+  // 카드별로 연 변수(설정 varOpen · LD가 읽는 저장 키 여섯과 겹치지 않는 설정 안 자리)
+  function varOpenOf(chaId) {
+    const m = state.settings.varOpen || {};
+    return (chaId && Array.isArray(m[chaId])) ? m[chaId] : [];
+  }
+  async function setVarOpen(chaId, name, on) {
+    if (!chaId || !name) return;
+    const m = Object.assign({}, state.settings.varOpen || {});
+    const list = (Array.isArray(m[chaId]) ? m[chaId] : []).filter((n) => n !== name);
+    if (on) list.push(name);
+    if (list.length) m[chaId] = list; else delete m[chaId];
+    state.settings.varOpen = m;
+    await saveSettings();
+  }
+  // 판정 → 화면용 보고(뺀 변수의 값 앞 30자는 화면에만 · 모델에게 보내는 글에는 넣지 않음)
+  function varReportOf(vr, env) {
+    return {
+      room: env && env.room, chaId: env && env.chaId, at: Date.now(),
+      total: vr.read.length + vr.skipped.length,
+      read: vr.read.map((r) => ({ name: r.name, len: r.val.length, why: r.why, cut: false })),
+      skipped: vr.skipped.map((s) => ({ name: s.name, len: s.len, tok: estTokens('- ' + s.key + ' = ' + s.val), head: s.val.slice(0, 30), why: s.why })),
+    };
+  }
+  // 화면을 열 때 지금 채팅을 새로 판정(AD를 부르지 않은 채팅에서도 보이게 · 판정은 자료 묶음과 같은 함수)
+  async function refreshVarView() {
+    const env = state.env;
+    if (!env) { state.varView = null; return; }
+    try {
+      const char = await api.getCharacter();
+      const chat = await api.getChatFromIndex(env.charIdx, env.chatIdx);
+      let mods = [];
+      try { mods = activeModuleList(await api.getDatabase(['modules', 'enabledModules', 'moduleIntergration', 'personas']), char, chat); } catch (e) { mods = []; }
+      const ss = (chat && chat.scriptstate && typeof chat.scriptstate === 'object') ? chat.scriptstate : {};
+      state.varView = varReportOf(ssVarsClassify(ss, ssVarsBuildCtx([char], mods, state.settings.moduleOff || {}, new Set(varOpenOf(env.chaId)))), env);
+      // v3.2.0 5단계 그룹 채팅: 참여 카드의 본체를 더해 다시 판정(자료 묶음과 같은 규칙 · 위 groupMembersOf)
+      const groupCards = await groupMembersOf(char);
+      if (groupCards.length) state.varView = varReportOf(ssVarsClassify(ss, ssVarsBuildCtx([char].concat(groupCards), mods, state.settings.moduleOff || {}, new Set(varOpenOf(env.chaId)))), env);
+    } catch (e) {
+      console.warn('[AD] 채팅 변수 목록을 읽지 못함', e);
+      state.varView = { err: true };
+    }
+  }
+  const VAR_WHY_LABEL = { plugin: '알려진 플러그인 변수', huge: '2만 자를 넘는 변수', 'small-over': '짧은 변수 합계를 넘음' };
+  function varWhyLabel(s) {
+    if (s.why === 'unknown') return (String(s.name).indexOf('__') === 0 && s.len <= 100) ? '출처를 모르는 __ 변수' : '출처를 모르는 큰 변수';
+    return VAR_WHY_LABEL[s.why] || String(s.why || '');
+  }
+  const fmtN = (n) => Number(n || 0).toLocaleString('en-US');
+  // 안내 글 = dev_notes.md 「사용자에게 보이는 글」의 마지막 판(12-04 제미나이 글 · 말씀 「제미나이 글대로 맞추기」) 그대로(tests/test_v320_vars.mjs ⑪이 줄마다 대조)
+  //   제작자 안내는 접이식 칸(제미나이 글 「(접이식 <details>: ▶ 모듈 제작자용 연동 방법)」 · 펼침 표시 ▶는 화면이 그림)
+  function varsGuideHtml() {
+    return '<div class="ghSetBlock"><div class="ghSetNote">AD는 채팅 변수를 아래 기준으로 참조해요.</div>'
+      + '<ol class="ghSetList">'
+      + '<li>출처가 확인된 변수는 자동으로 참조해요. (현재 카드의 변수, 같은 제작자의 호환 모듈봇 · 카드 변수, 연동 표식이 있는 모듈의 변수, 수동 참조 포함 변수)</li>'
+      + '<li>출처가 확인되지 않은 변수는 짧은 값(100자 이하)만 참조해요.</li>'
+      + '<li>참조에서 제외된 변수는 아래 목록에서 확인할 수 있고, 필요하면 [참조 포함]을 눌러 수동으로 포함할 수 있어요.</li>'
+      + '</ol>'
+      + '<div class="ghSetNote">안전장치</div>'
+      + '<ul class="ghSetList">'
+      + '<li>서사와 무관한 것으로 알려진 플러그인 변수(NPC Manager · socialrisu · 라이트보드 · GigaTrans · 유미 트랜스)는 처음부터 참조에서 제외해요.</li>'
+      + '<li>한 변수가 2만 자를 넘으면 자동으로 참조에서 제외해요. 다만 사용자가 직접 [참조 포함]을 누른 변수는 그대로 참조해요.</li>'
+      + '</ul>'
+      + '<details class="ghSetFold"><summary class="ghSetNote">모듈 제작자용 연동 방법</summary>'
+      + '<div class="ghSetNote">모듈 변수를 AD · LD가 자동으로 참조하게 하려면, 모듈 편집 → 트리거 스크립트의 Lua 칸 맨 윗줄에 <code>-- @ad-vars: 접두사_, 변수이름</code> 한 줄을 넣어 주세요.</div>'
+      + '<div class="ghSetNote">트리거가 비어 있는 모듈은 [Lua]를 누른 뒤 이 한 줄을 넣으면 돼요(전환 확인 창이 떠도 비어 있던 칸이라 기존 내용이 사라지지 않아요).</div>'
+      + '<div class="ghSetNote">블록 트리거를 쓰는 모듈은 Lua로 바꾸지 말고(바꾸면 블록 트리거가 사라져요), 트리거 스크립트에 주석 블록을 하나 추가해 같은 한 줄을 적어 주세요.</div>'
+      + '</details>'
+      + '</div>';
+  }
+  function varsHtml() {
+    const env = state.env;
+    const v = state.varView;
+    let body;
+    if (!env) body = '<div class="ghSetBlock"><div class="ghSetNote">채팅방을 연 상태에서 열면 이 채팅의 채팅 변수가 보여요.</div></div>';
+    else if (!v) body = '<div class="ghSetBlock"><div class="ghSetNote">채팅 변수를 읽는 중이에요.</div></div>';
+    else if (v.err) body = '<div class="ghSetBlock"><div class="ghSetNote">채팅 변수를 읽지 못했어요. 채팅방을 다시 연 뒤 이 화면을 다시 열면 돼요.</div></div>';
+    else {
+      const sk = v.skipped;
+      const sum = sk.reduce((a, s) => { a.len += s.len; a.tok += s.tok; return a; }, { len: 0, tok: 0 });
+      const lr = state.varReport;
+      const cutList = (lr && lr.room === env.room && Array.isArray(lr.read)) ? lr.read.filter((r) => r.cut) : [];
+      const opened = varOpenOf(env.chaId);
+      const here = new Set(v.read.map((r) => r.name).concat(sk.map((s) => s.name)));
+      body = '<div class="ghSetBlock"><div class="ghSetNote">이 채팅방의 변수 ' + fmtN(v.total) + '개 중 ' + fmtN(v.read.length) + '개를 참조 중이고, '
+        + fmtN(sk.length) + '개(총 ' + fmtN(sum.len) + '자 · 약 ' + fmtK(sum.tok) + '토큰)를 참조에서 제외했어요.</div>'
+        + (cutList.length ? '<div class="ghSetNote">마지막 AD 호출 때 토큰 안전장치가 참조한 변수 가운데 ' + fmtN(cutList.length) + '개를 잘랐어요: ' + esc(cutList.map((r) => r.name).join(', ')) + '</div>' : '')
+        + '</div>'
+        + '<div class="ghSetHead">참조 제외 변수 ' + fmtN(sk.length) + '개</div>'
+        + '<div class="ghSetBlock">' + (sk.length
+          ? sk.map((s) => '<div class="ghSetRow"><label><span class="ghVarName">' + esc(s.name) + '</span> <span class="ghDim">' + fmtN(s.len) + '자 · 약 ' + fmtK(s.tok) + '토큰 · ' + esc(varWhyLabel(s)) + '</span>'
+            + '<span class="ghSetNote ghVarHead">' + esc(s.head) + (s.len > 30 ? '…' : '') + '</span></label>'
+            + '<button class="ghHBtn" data-action="var-open" data-name="' + esc(s.name) + '">참조 포함</button></div>').join('')
+          : '<div class="ghSetNote">참조에서 제외한 변수가 없어요.</div>') + '</div>'
+        + '<div class="ghSetHead">수동 참조 포함 변수 ' + fmtN(opened.length) + '개</div>'
+        + '<div class="ghSetBlock">' + (opened.length
+          ? opened.map((n) => '<div class="ghSetRow"><label><span class="ghVarName">' + esc(n) + '</span>' + (here.has(n) ? '' : ' <span class="ghDim">이 채팅방에는 없음</span>') + '</label>'
+            + '<button class="ghHBtn" data-action="var-close" data-name="' + esc(n) + '">참조 제외</button></div>').join('')
+          : '<div class="ghSetNote">수동으로 참조에 포함한 변수가 없어요. 한 번 포함한 변수는 카드별로 기억되어, 같은 카드의 다른 채팅방에서도 계속 참조해요.</div>') + '</div>';
+    }
+    return '<div class="ghSubBar"><button class="ghHBtn" data-action="vars-back">← 돌아가기</button>'
+      + '<span class="ghSubTitle ghSetTitle">채팅 변수</span><span style="width:92px"></span></div>'
+      + '<div class="ghBody"><div class="ghSet">' + varsGuideHtml() + body + '</div></div>';
+  }
+
   async function buildContextBlock(opts) {
     opts = opts || {};
     const ldWanted = ldCtxNext; ldCtxNext = false; // v3.1.0 LD 연동: 부르는 쪽이 바로 앞에서 켠 깃발(이 호출의 자료에 LD 지침 칸을 실을지) · 읽자마자 끔
@@ -3658,6 +4045,7 @@
     const parts = [];
     const brk = { card: 0, lore: 0, arc: 0, cue: 0, log: 0, etc: 0 };
     const pool = { lore: [], mem: [], wl: [], ss: [], log: [] };   // 토큰 안전장치 예산 대상 구간(v2.2.0)
+    pool.dusk = [];   // v3.2.0 4단계 더스크 기억(토큰 안전장치 예산 대상 · 위그로어 기억 다음 차례)
     const memIds = [];   // 요약별로 그 요약이 줄인 메시지 ID(hypaV3 chatMemos)
     const logIds = [];   // 로그 자리별 메시지 ID · latestIds = 보장되는 가장 최근 메시지 2개
     const latestIds = [];
@@ -3807,6 +4195,7 @@
       console.error('[AD] 로어북 조회 실패', e);
     }
 
+    const hypaAt = parts.length; // v3.2.0 4단계: 하이파메모리 요약 칸이 쌓이기 시작하는 자리(아래 장기기억 규칙이 걷어 낼 때 씀)
     // 서사 기억 (조건부 — hypaV3Data 있을 때만) — 토큰 안전장치 예산 대상(오래된 요약부터 잘림)
     const summaries = chat && chat.hypaV3Data && Array.isArray(chat.hypaV3Data.summaries)
       ? chat.hypaV3Data.summaries : null;
@@ -3822,6 +4211,7 @@
       parts.push('');
     }
 
+    const hypaEnd = parts.length; // v3.2.0 4단계: 하이파메모리 요약 칸이 끝난 자리
     // v3.0.0 8단계 위그로어 기억(조건부 — 이 채팅에 위그로어의 기억 묶음이 있을 때만 · 위 wygUnitsOf) — 토큰 안전장치 예산 대상(하이파메모리 요약 다음 차례로 채움 · 오래된 기억부터 잘림)
     const wlUnits = await wygUnitsOf(chat, env && env.room);
     if (wlUnits.length) {
@@ -3831,22 +4221,60 @@
       parts.push('');
     }
 
-    // 엔진 상태 (조건부 — chatVar 장부 있을 때만) — 토큰 안전장치 예산 대상(가장 먼저 잘림)
-    const ss = chat && chat.scriptstate;
-    if (ss && typeof ss === 'object' && Object.keys(ss).length) {
-      parts.push('[SYSTEM STATE (engine variables of this chat)]');
-      for (const [k, v] of Object.entries(ss)) {
-        // NPC Manager 내부 저장분(스냅샷 · 캐시 · 요청 사본) = NPC 정보는 채팅 로어북으로 이미 들어감 → 제외(깃헙 이슈 #1 · 기획자님 09-29)
-        if (/^\$?npc-manager_/.test(k)) continue;
-        // socialrisu 게시판 · 프로필 저장분($__sr:) = 정사가 아닌 부가요소(LBDATA 와 같은 성격) → 제외(기획자님 09-29)
-        if (/^\$?__sr:/.test(k)) continue;
-        // v3.1.1 라이트보드 저장분(삽화 태그 기록 lb-xnai-stack · lb-xnai-history · 미니보드 · 미니톡 · 뉴스 · 백엔드 표시) = 정사가 아닌 부가요소 → 제외(12-01)
-        if (/^\$?(__)?(lb-|lightboard\.)/.test(k)) continue;
-        parts.push({ slot: 'ss', i: pool.ss.length });
-        pool.ss.push('- ' + k + ' = ' + String(v));
-      }
-      parts.push({ note: 'ss' });
+    // v3.2.0 4단계 더스크 아틀리에 기억(조건부 — Dusk가 켜져 있고 이 자료의 채팅이 리스 화면에 열린 채팅일 때만 · 위 duskMemoryLines) — 토큰 안전장치 예산 대상(위그로어 기억 다음 차례 · 블록 앞쪽부터 채움)
+    const duskLines = (await duskSameChat(env)) ? await duskMemoryLines() : [];
+    if (duskLines.length) {
+      parts.push('[STORY MEMORY (Dusk Atelier memory block — the long-term memory the Dusk Atelier plugin prepared for the next reply in this chat)]');
+      for (const l of duskLines) { parts.push({ slot: 'dusk', i: pool.dusk.length }); pool.dusk.push(l); }
+      parts.push({ note: 'dusk' });
       parts.push('');
+    }
+    // v3.2.0 4단계 장기기억 규칙(기획자님 12-02 「하이파와 위그로어 or 더스크가 같이 들어옴 : 하이파를 버림」 · 「하이파만 들어옴 : 하이파를 참고함」)
+    //   위그로어 기억이나 더스크 기억이 실리면 위에서 실은 하이파메모리 요약 칸을 걷어 냄(그 칸을 쌓는 위 줄들은 그대로 두고, 쌓인 자리를 여기서 걷음)
+    if (hypaEnd > hypaAt && (wlUnits.length || duskLines.length)) {
+      parts.splice(hypaAt, hypaEnd - hypaAt);
+      pool.mem.length = 0;
+      memIds.length = 0;
+    }
+
+    // 엔진 상태 (조건부 — chatVar 장부 있을 때만) — 토큰 안전장치 예산 대상(가장 먼저 잘림)
+    // v3.2.0 1단계: 세 줄 원칙 + 안전장치 둘로 고른 변수만 싣는다(위 AD_VARS 구역)
+    //   그 전 판에서 이름으로 빼던 세 갈래(NPC Manager npc-manager_ · socialrisu __sr: · 라이트보드 lb- · __lb- · lightboard.)는 알려진 플러그인 변수로 그대로 빠짐
+    //   뺀 변수와 까닭은 state.varReport에 남김(2단계 「채팅 변수」 메뉴가 씀 · 값 앞 30자는 화면에만 · 모델에게 보내는 글에는 넣지 않음)
+    const ss = chat && chat.scriptstate;
+    state.varReport = null; // v3.2.0 2단계: 이번 호출의 판정만 남김(채팅 변수가 없는 호출 뒤에 앞 호출의 것이 남지 않게)
+    if (ss && typeof ss === 'object' && Object.keys(ss).length) {
+      const vr = ssVarsClassify(ss, ssVarsBuildCtx([char], ctxModules, state.settings.moduleOff || {}, null));
+      state.varReport = {
+        room: env && env.room,
+        read: vr.read.map((r) => ({ name: r.name, len: r.val.length, why: r.why })),
+        skipped: vr.skipped.map((s) => ({ name: s.name, len: s.len, head: s.val.slice(0, 30), why: s.why })),
+      };
+      // v3.2.0 2단계: 사용자가 연 변수(설정 varOpen · 카드별)가 있으면 그 변수를 넣어 다시 판정 · 화면용 보고(크기 · 추정 토큰 · 값 앞 30자)로 다시 만듦
+      //   (위 두 줄은 원문 잠금 가드가 지키는 줄이라 그대로 두고 여기서 덮어씀)
+      const openedNow = varOpenOf(env && env.chaId);
+      if (openedNow.length) {
+        const vr2 = ssVarsClassify(ss, ssVarsBuildCtx([char], ctxModules, state.settings.moduleOff || {}, new Set(openedNow)));
+        vr.read = vr2.read;
+        vr.skipped = vr2.skipped;
+      }
+      // v3.2.0 5단계 그룹 채팅: 그룹 카드면 참여 카드의 본체를 더해 다시 판정(연 변수 포함 · 위 groupMembersOf)
+      const groupCards = await groupMembersOf(char);
+      if (groupCards.length) {
+        const vr3 = ssVarsClassify(ss, ssVarsBuildCtx([char].concat(groupCards), ctxModules, state.settings.moduleOff || {}, new Set(openedNow)));
+        vr.read = vr3.read;
+        vr.skipped = vr3.skipped;
+      }
+      state.varReport = varReportOf(vr, env);
+      if (vr.read.length) {
+        parts.push('[SYSTEM STATE (engine variables of this chat)]');
+        for (const r of vr.read) {
+          parts.push({ slot: 'ss', i: pool.ss.length });
+          pool.ss.push('- ' + r.key + ' = ' + r.val);
+        }
+        parts.push({ note: 'ss' });
+        parts.push('');
+      }
     }
 
     // 스토리 아크 (채팅 단위 · 저장 키 = ARC_PREFIX + room)
@@ -3960,6 +4388,7 @@
     // 최근 대화(새것부터) → 장기기억(새것부터) → 비상시 로어북(앞쪽부터) → 채팅 변수. 자르는 순서는 그 반대. 끔 = 전부 넣는다.
     // 장기기억을 키워드 로어북보다 앞에 두는 이유(기획자님): 로그 밖의 과거는 요약으로만 알 수 있고, 키워드 로어북은 빠져도 카드가 덜 설명될 뿐 설명은 된다.
     const keep = { log: [], lore: [], mem: [], wl: [], ss: [] };
+    keep.dusk = []; // v3.2.0 4단계 더스크 기억(아래 줄이 pool.dusk에 맞춰 채움)
     for (const k of Object.keys(keep)) keep[k] = pool[k].map(() => !state.settings.tokenGuard);
     const fwd = (n) => Array.from({ length: n }, (_, i) => i);
     let room = (state.settings.tokenMax | 0) - 200 - estTokens(parts.filter((p) => typeof p === 'string').join('\n'));
@@ -3983,14 +4412,18 @@
     if (state.settings.tokenGuard) {
       fill('mem', fwd(pool.mem.length).reverse(), true, redundant);
       fill('wl', fwd(pool.wl.length).reverse(), true); // v3.0.0 8단계 위그로어 기억 = 장기기억이라 하이파메모리 요약 다음 · 키워드 로어북보다 앞(새 기억부터 채움)
+      fill('dusk', fwd(pool.dusk.length), true); // v3.2.0 4단계 더스크 기억 = 장기기억이라 위그로어 기억 다음 · 키워드 로어북보다 앞(블록 앞쪽부터 채움 · 뒤쪽부터 잘림)
       fill('lore', fwd(pool.lore.length), false);
       fill('ss', fwd(pool.ss.length), false);
     }
+    // v3.2.0 2단계: 토큰 안전장치가 자른 채팅 변수를 「채팅 변수」 화면에 보이게(읽은 변수의 차례 = pool.ss의 차례)
+    if (state.varReport && Array.isArray(state.varReport.read)) state.varReport.read.forEach((r, i) => { r.cut = !keep.ss[i]; });
     const cut = (k) => keep[k].filter((x, i) => !x && !(k === 'mem' && redundant[i])).length;
     const NOTE = {
       lore: (n) => '(… ' + n + ' entries omitted by the token safety limit. Tell the Director if you need them.)',
       mem: (n) => '(… ' + n + ' older summaries omitted by the token safety limit)',
       wl: (n) => '(… ' + n + ' older memory units omitted by the token safety limit)',
+      dusk: (n) => '(… ' + n + ' lines of the Dusk Atelier memory block omitted by the token safety limit)',
       ss: (n) => '(… ' + n + ' variables omitted by the token safety limit)',
       log: (n) => '(… ' + n + ' older messages omitted by the token safety limit)',
     };
@@ -4013,6 +4446,13 @@
     return String(text || '')
       .replace(/<(thoughts|thinking|think|reasoning|preventing_repetition)\b[^>]*>[\s\S]*?<\/\1>/gi, '')
       .replace(/\[LBDATA START\][\s\S]*?\[LBDATA END\]/g, '')
+      // v3.2.0 3단계 대화 정리(이름 목록 방식 · 번역문은 남김): GigaTrans 원문 블록(<GigaTrans>…</GigaTrans>) · 표식 <GT-SEP/> · <GT-CTRL/> ·
+      //   라이트보드 삽화 표식 <lb-xnai …>…</lb-xnai>(스스로 닫는 꼴 먼저) · 유미 트랜스 번역 표식(HTML 주석 꼴 yumi-tr:v1:<ID>:start · end · yumi-tr-hypa-start · end · 원문은 채팅 변수 __yumi_tr.에만 있음)
+      .replace(/<GigaTrans\b[^>]*>[\s\S]*?<\/GigaTrans>/gi, '')
+      .replace(/<GT-(?:SEP|CTRL)\b[^>]*>/gi, '')
+      .replace(/<lb-xnai\b[^>]*\/>/gi, '')
+      .replace(/<lb-xnai\b[^>]*>[\s\S]*?<\/lb-xnai>/gi, '')
+      .replace(/<!\-\-\s*yumi-tr\b[\s\S]*?\-\->/gi, '')
       .replace(/\n{3,}/g, '\n\n')
       .trim();
   }
@@ -9873,6 +10313,7 @@
     .ghSetNote { font-size: 12px; color: var(--ghSub); }
     .ghSetHead { font-size: 15px; font-weight: 700; padding: 22px 0 2px; }
     .ghSetList { margin: 0; padding-left: 18px; font-size: 12px; color: var(--ghSub); line-height: 1.6; display: flex; flex-direction: column; gap: 4px; }
+    .ghSetFold > summary { cursor: pointer; } .ghSetFold > .ghSetNote { margin-top: 4px; }
     .ghSetVer { text-align: center; border-bottom: none; }
     .ghSetArea { width: 100%; min-height: 80px; resize: vertical; border: 1px solid var(--ghBorder); border-radius: 8px; background: var(--ghInput); color: inherit; padding: 10px; font-size: 12.5px; font-family: Consolas, monospace; line-height: 1.5; box-sizing: border-box; }
     .ghAdv { border: 1px solid var(--ghBorder); border-radius: 12px; background: var(--ghCard); }
@@ -9943,6 +10384,9 @@
     .ghCueUsedLeft { background: transparent; border-style: dashed; border-color: var(--ghSub); color: var(--ghSub); padding: 0 14.5px; }
     .ghCuePreview.ghCueDim { color: var(--ghSub); }
     .ghTokLine { font-size: 11.5px; color: var(--ghSub); padding: 0 20px 12px; flex: 0 0 auto; }
+.ghTokVar { border: 0; background: none; padding: 0; margin-left: 6px; color: inherit; font: inherit; text-decoration: underline; cursor: pointer; }
+.ghVarName { word-break: break-all; font-weight: 600; }
+.ghVarHead { display: block; word-break: break-all; }
     .ghUpd { margin: 10px 0; border: 1px dashed #a4707e88; border-radius: 10px; padding: 10px 12px; display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
     .ghUpdLabel { font-weight: 700; font-size: 13px; color: #a4707e; }
     .ghUpdBody { flex-basis: 100%; font-size: 12.5px; color: var(--ghSub); line-height: 1.5; }
@@ -10439,6 +10883,7 @@
   }
 
   function tabsHtml() {
+    if (state.screen === 'vars') return ''; // v3.2.0 2단계 「채팅 변수」 화면은 설정처럼 탭 없이(패널을 짜는 줄의 조건은 원문 잠금 가드가 지키는 줄이라 그대로 둠)
     const meetingActive = state.screen === 'list' || state.screen === 'chat';
     const arcActive = state.screen === 'arc';
     return '<div class="ghTabs">'
@@ -11243,6 +11688,10 @@
           + ' · 최근 대화 ' + fmtK(b.log) + ' · 회의 ' + fmtK(lt.hist) + (lt.diag ? ' · 진단 자료 ' + fmtK(lt.diag) : '') + ')';
       }
     }
+    // v3.2.0 2단계: 마지막 AD 호출에서 뺀 채팅 변수가 있으면 「뺀 변수 K개」 → 누르면 「채팅 변수」 화면(아래 반환 줄은 원문 잠금 가드가 지키는 줄이라 줄 글에 붙임)
+    const vr = state.varReport;
+    const vk = (vr && state.env && vr.room === state.env.room && Array.isArray(vr.skipped)) ? vr.skipped.length : 0;
+    if (vk) line += ' <button class="ghTokVar" data-action="vars-open">참조 제외 변수 ' + vk + '개</button>';
     return '<div class="ghTokLine">' + line + ' <span class="ghDim">| 추정치</span></div>';
   }
 
@@ -11645,6 +12094,9 @@
       + '<li>고른 상태는 모듈마다 기억돼요. 전역 · 이 카드 · 이 채팅방 어디서 켠 모듈이든 같아요.</li>'
       + '</ul>'
       + modRows + '</div>'
+      // v3.2.0 2단계 「채팅 변수」(2단 메뉴 · 모듈 참조 설정 옆 · 기획자님 「설정에 2뎁스 메뉴를 하나 만들자」)
+      + '<div class="ghSetBlock"><div class="ghSetRow"><label>채팅 변수</label><button class="ghHBtn" data-action="vars-open">보기</button></div>'
+      + '<ul class="ghSetList"><li>AD가 이 채팅의 채팅 변수를 어떤 기준으로 읽는지, 읽지 않은 변수가 무엇인지 보고 열 수 있어요.</li></ul></div>'
       + '<div class="ghSetHead">플러그인 저장소에 넣어두기</div>'
       + '<div class="ghSetBlock">' + bundle + '</div>'
       + '<div class="ghSetHead">데이터 청소</div>'
@@ -11816,10 +12268,16 @@
 
     // 11-13 가져오기 화면은 그 채팅방을 보는 동안만(가져올 자료가 걷혔으면 열기 전에 보던 화면으로)
     if (state.screen === 'move' && !(state.move && state.env && state.move.room === state.env.room)) closeMove();
+    // v3.2.0 2단계: 「채팅 변수」 화면을 연 채 채팅방이 바뀌었으면 지금 채팅방으로 다시 판정
+    if (state.screen === 'vars' && state.varView && !state.varView.err && state.env && state.varView.room !== state.env.room) {
+      state.varView = null;
+      refreshVarView().then(() => { if (state.screen === 'vars') render(); });
+    }
     let inner;
     if (state.screen === 'chat' && state.thread) inner = chatHtml();
     else if (state.screen === 'move') inner = moveScreenHtml(); // 11-13 다른 채팅방에서 가져오기(설정 화면처럼 따로 열림)
     else if (state.screen === 'settings') inner = settingsHtml();
+    else if (state.screen === 'vars') inner = varsHtml(); // v3.2.0 2단계 설정 → 채팅 변수(설정처럼 따로 열림)
     else if (state.screen === 'arc') inner = arcTabHtml();
     else if (state.screen === 'cue') inner = cueTabHtml();
     else if (state.screen === 'lore') inner = loreTabHtml();
@@ -13774,6 +14232,38 @@
             }
           } catch (e) { /* keys 미지원 환경 — 줄 없이 */ }
           render();
+          break;
+        // v3.2.0 2단계 「채팅 변수」 화면(설정의 「보기」 · 편집회의 토큰 줄의 「뺀 변수 K개」에서 들어감)
+        case 'vars-open':
+          if (state.screen === 'settings') dropSetDrafts(); // 설정에서 들어오면 치던 글을 걷음(맞는 값은 위 설정 즉시 저장에서 먼저 저장됨 · 설정을 빠져나가는 누름과 같게)
+          if (state.screen !== 'vars') state.varsFrom = state.screen;
+          state.screen = 'vars';
+          state.varView = null;
+          render();
+          await refreshVarView();
+          if (state.screen === 'vars') render();
+          break;
+        case 'vars-back': {
+          const to = state.varsFrom || 'settings';
+          state.varsFrom = null;
+          if (to === 'settings') {
+            state.screen = 'settings';
+            dropSetDrafts();
+            state.activeModules = null;
+            refreshModuleList().then(() => { if (state.screen === 'settings') render(); });
+          } else {
+            state.screen = (to === 'chat' && !state.thread) ? 'list' : to;
+          }
+          render();
+          break;
+        }
+        case 'var-open':
+        case 'var-close':
+          if (state.env && el.dataset.name) {
+            await setVarOpen(state.env.chaId, el.dataset.name, action === 'var-open');
+            await refreshVarView();
+            render();
+          }
           break;
         case 'bundle-ask': await askBundle(el.dataset.kind); break;
         case 'bundle-cancel':
