@@ -1,7 +1,7 @@
 //@name AD_get_over_here
-//@display-name AD야 잠깐 와봐 v3.2.0
+//@display-name AD야 잠깐 와봐 v3.2.1
 //@api 3.0
-//@version 3.2.0
+//@version 3.2.1
 //@update-url https://raw.githubusercontent.com/ohohodeathwa/adgetoverhere/main/ad_get_over_here.js
 //@link https://github.com/ohohodeathwa/adgetoverhere Documentation
 
@@ -180,7 +180,7 @@
   const SETTING_ID = 'ad-plugin-setting';
   // v2.2.0 구간별 고정 제한(로어북 60,000자 · 장기기억 20,000자 · 변수 값 4,000자) 폐지 → 토큰 안전장치 하나로(기획자님 09-29)
   const FENCE = '```';
-  const AD_VERSION = '3.2.0';
+  const AD_VERSION = '3.2.1';
   // v2.3.0 AD 카드 연동(회의 기억) — 기획자님 09-30 확정(dev_notes 2.3.0 절):
   // 회의 응답마다 끝에 <meeting_memo> 한 줄(질문 요지 · 답 요지 · 마지막 말)을 받아 회의 목록 항목에 저장하고,
   // AD 카드의 본 모델 요청 때 모든 카드 · 모든 채팅을 통틀어 최근 N건을 <meeting_notes> 시스템 메시지로 끼운다. 카드 · 채팅에 쓰는 것 0.
@@ -568,6 +568,7 @@
     arcBusyTok: 0,      // v3.0.0 7단계 검토 반영(A1): 아크 호출 번호 — 바쁨은 그 번호의 호출이 끝날 때만 풂(패널을 다시 열어 풀린 뒤 시작한 호출을 앞 호출이 풀지 않게 · 큐 · 점검과 같은 방식)
     arcReflect: null,   // v3.0.0 7단계 점검 반영안(바뀌기 전후 나란히 · [적용] 전 · 저장하지 않음) — { room, arcBefore, arcAfter, arcSig, planId, turns, cue, verdict, checkTs, totalBefore, totalAfter }
     arcRebaseAsk: false, // v3.0.0 「지금부터 1턴으로 다시 잡기」 확인 줄
+    arcPauseWarnClosed: {}, // v3.2.1 방별 일시정지 경과·큐 불일치 경고 닫기 지문(턴/큐가 더 바뀌면 다시 뜸)
     arcScrollNow: false, // v3.0.0 3단계 아크 탭을 열 때 한 번 글 상자를 지금 챕터로 내림(11-06 결정 #14)
     arcAdaptNote: '',
     arcDeleteAsk: false,
@@ -1131,20 +1132,128 @@
   function arcBaseOf(plan) {
     const b = (plan && plan.baseTurn > 0) ? plan.baseTurn : 0;
     const carry = (plan && plan.carry > 0) ? plan.carry : 0;
-    return b - carry;
+    const pausedOffset = (plan && plan.pausedOffset > 0) ? (plan.pausedOffset | 0) : 0;
+    return b - carry + pausedOffset;
   }
 
-  // 11-15 기능 점검(점3 · 기획자님 「그 채팅방 아크 진행도를 적고 이어지도록 해줘」): 그 채팅방의 아크 턴을 진행 키에 적어 둠(seenTurn)
-  //   까닭 = 포켓리스는 이번 접속에서 열지 않은 채팅방의 대화를 읽어 두지 않고 빈 자리 표시로 둠(_placeholder: true · message = [] · 포켓리스 chatStorage.ts stubToPlaceholder ·
-  //     플러그인이 받는 카드 사본에도 그대로 옴 = v3.svelte.ts getCharacterForPlugin이 $state.snapshot(char)을 넘김)
-  //     → 그 채팅방의 아크 턴을 대화에서 셀 수 없어 가져오기 목록이 「아크 0턴째」가 되고, 가져온 뒤 턴이 이어지지 않았음(실측: 시험용 포켓리스 · 20턴을 돌린 채팅방)
-  //   적는 때 = 응답이 끝날 때(onOutput · 리스가 넘긴 카드와 채팅으로 셈) · 가져올 때(이월 턴과 같은 값) · 「1챕터부터 다시 시작」(값을 지움 = 0턴)
-  //     빈 자리 표시인 채팅에서 센 값은 적지 않음(0이 되어 적어 둔 값을 덮음) · 읽는 길(방 다시 읽기 · 가져오기 목록)에서는 쓰지 않음
-  //   읽는 때 = 가져오기 목록 · 가져오기의 이월 턴(arcTurnOfChat) — 그 채팅의 대화를 읽을 수 없을 때만 · 읽을 수 있으면 전과 같이 대화를 셈(적어 둔 값과 달라도)
-  //   적어 둔 값이 없는 진행 키(이 고침 전의 기록 · 만든 뒤 응답이 없던 스토리 아크) = 전과 같은 셈 · 진행 키가 없는 옛 스토리 아크에는 적지 않음(시작점을 모름)
-  //   아크 구분(arcIdOf)은 만든 때 · 다시 시작한 때만 보므로 이 칸으로는 바뀌지 않음 · 리스 본체에는 빈 자리 표시가 없어 읽는 쪽이 전과 같음
+  // v3.2.1 스토리 아크 일시정지 판별 · 유효 아크 턴 · 정지 상세 정보 (진행 가이드 스위치 통합 · LD v1.1.2 호환 규격)
+  function isArcPaused(plan, parsed) {
+    if (!plan || typeof plan !== 'object') return false;
+    if (parsed && parsed.source === 'whole') return false;
+    if (plan.paused === true) return true;
+    if (plan.paused !== false && Number.isInteger(plan.pausedAt)) return true;
+    if (plan.guide === false) return true;
+    return false;
+  }
+  function arcEffectiveTurn(plan, turns, parsed) {
+    const base = arcBaseOf(plan);
+    if (isArcPaused(plan, parsed)) {
+      if (Number.isInteger(plan.pausedArcTurn)) return Math.max(0, plan.pausedArcTurn);
+      if (Number.isInteger(plan.pausedAt)) return Math.max(0, plan.pausedAt - base);
+    }
+    return Math.max(0, (turns | 0) - base);
+  }
+  function arcPauseInfo(plan, parsed, turns, cues) {
+    if (!isArcPaused(plan, parsed)) return null;
+    const base = arcBaseOf(plan);
+    const pausedAt = Number.isInteger(plan.pausedAt) ? plan.pausedAt : null;
+    const pausedArcTurn = Number.isInteger(plan.pausedArcTurn)
+      ? Math.max(0, plan.pausedArcTurn)
+      : (pausedAt != null ? Math.max(0, pausedAt - base) : (Number.isInteger(turns) ? Math.max(0, turns - base) : null));
+    let pausedChapter = Number.isInteger(plan.pausedChapter) ? plan.pausedChapter : null;
+    if (pausedChapter == null && pausedArcTurn != null && pausedArcTurn >= 1
+      && parsed && (parsed.source === 'v3' || parsed.source === 'parsed')) {
+      const p = arcPosition(parsed.cells, pausedArcTurn);
+      pausedChapter = ((p.kind === 'in' || p.kind === 'gap') && p.cell) ? p.cell.n : null;
+    }
+    const elapsed = (pausedAt != null && Number.isInteger(turns)) ? Math.max(0, turns - pausedAt) : 0;
+    const usedNow = Array.isArray(cues) ? cues.filter((c) => c && (c.done || c.sentAt)).length : 0;
+    const cuesUsedDuringPause = (Number.isInteger(plan.pausedUsedCues) && Array.isArray(cues))
+      ? Math.max(0, usedNow - plan.pausedUsedCues)
+      : 0;
+    return { pausedAt, pausedArcTurn, pausedChapter, elapsed, cuesUsedDuringPause };
+  }
+  function arcPauseWarnSig(info) {
+    return info ? (String(info.pausedAt) + ':' + info.elapsed + ':' + info.cuesUsedDuringPause) : '';
+  }
+  function arcResumeNoticeOf(plan) {
+    const rn = plan && plan.resumeNotice;
+    return (rn && typeof rn === 'object' && ((rn.elapsed | 0) > 0 || (rn.cuesUsedDuringPause | 0) > 0)) ? rn : null;
+  }
+  async function dismissArcResumeNotice(room) {
+    if (!room) return;
+    const prev = await loadArcPlan(room);
+    if (!prev || !prev.resumeNotice) return;
+    const next = Object.assign({}, prev);
+    delete next.resumeNotice;
+    await saveArcPlan(room, next);
+    if (state.env && state.env.room === room) state.arcPlan = next;
+  }
+  // v3.2.1 스토리 아크 통합 일시정지 / 이어서 진행(재개) — 전체화면 · 팝오버 · 큐시트 탭 공용
+  async function toggleArcPause() {
+    if (!state.env || !(state.arc && state.arc.trim())) return;
+    const pg = parseArcCells(state.arc);
+    if (pg.source === 'whole') { render(); return; }
+    const room = state.env.room;
+    const prevPlan = await loadArcPlan(room);
+    const on = !arcGuideOn(prevPlan, pg);
+    const turnsNow = await chatTurnsNow(state.env);
+    if (state.env && state.env.room === room) state.env.turns = turnsNow;
+    let cuesNow = state.cues || [];
+    try { cuesNow = await loadCues(room); } catch (e) { /* 화면 값 폴백 */ }
+    const usedNow = Array.isArray(cuesNow) ? cuesNow.filter((c) => c && (c.done || c.sentAt)).length : 0;
+    let plan;
+    let msg;
+    if (!on) {
+      // 진행 중 → 일시정지
+      const base = arcBaseOf(prevPlan);
+      const arcTurnNow = Math.max(0, turnsNow - base);
+      const pos = (pg.source === 'v3' || pg.source === 'parsed') && arcTurnNow >= 1 ? arcPosition(pg.cells, arcTurnNow) : null;
+      const chNo = (pos && (pos.kind === 'in' || pos.kind === 'gap') && pos.cell) ? pos.cell.n : null;
+      plan = Object.assign(
+        { v: 1, baseTurn: 0, meta: {}, createdAt: Date.now() },
+        prevPlan || { legacyStart: true },
+        { guide: false, paused: true, pausedAt: turnsNow, pausedArcTurn: arcTurnNow, pausedChapter: chNo, pausedUsedCues: usedNow }
+      );
+      delete plan.resumeNotice;
+      if (state.arcPauseWarnClosed) delete state.arcPauseWarnClosed[room];
+      msg = '스토리 아크를 일시정지했어요. 진행 가이드와 정기 점검이 멈춰요.';
+    } else {
+      // 일시정지(또는 구형 비활성) → 이어서 진행(재개)
+      const wasExplicitPause = isArcPaused(prevPlan, pg) && Number.isInteger(prevPlan && prevPlan.pausedAt);
+      const elapsed = wasExplicitPause ? Math.max(0, turnsNow - prevPlan.pausedAt) : 0;
+      const cuesUsed = (wasExplicitPause && Number.isInteger(prevPlan.pausedUsedCues))
+        ? Math.max(0, usedNow - prevPlan.pausedUsedCues)
+        : 0;
+      const nextOffset = ((prevPlan && prevPlan.pausedOffset > 0) ? (prevPlan.pausedOffset | 0) : 0) + elapsed;
+      const resumeNotice = (elapsed > 0 || cuesUsed > 0)
+        ? {
+          pausedChapter: prevPlan.pausedChapter != null ? prevPlan.pausedChapter : null,
+          pausedArcTurn: prevPlan.pausedArcTurn != null ? prevPlan.pausedArcTurn : null,
+          elapsed,
+          cuesUsedDuringPause: cuesUsed,
+          at: Date.now(),
+        }
+        : null;
+      plan = Object.assign(
+        { v: 1, baseTurn: 0, meta: {}, createdAt: Date.now() },
+        prevPlan || { legacyStart: true },
+        { guide: true, paused: false, pausedAt: null, pausedArcTurn: null, pausedChapter: null, pausedUsedCues: null }
+      );
+      if (nextOffset > 0) plan.pausedOffset = nextOffset; else delete plan.pausedOffset;
+      if (resumeNotice) plan.resumeNotice = resumeNotice; else delete plan.resumeNotice;
+      if (state.arcPauseWarnClosed) delete state.arcPauseWarnClosed[room];
+      msg = resumeNotice ? '스토리 아크를 재개했어요. 정지 중 지나간 내용을 점검해 보세요.' : '스토리 아크를 이어서 진행해요.';
+    }
+    await saveArcPlan(room, plan);
+    if (state.env && state.env.room === room) state.arcPlan = plan;
+    render();
+    toast(msg);
+  }
+
   function chatUnread(chat) { return !!(chat && chat._placeholder === true); }
   function arcTurnOfChat(chat, plan) {
+    if (isArcPaused(plan) && Number.isInteger(plan.pausedArcTurn)) return Math.max(0, plan.pausedArcTurn);
     if (chatUnread(chat) && plan && Number.isInteger(plan.seenTurn) && plan.seenTurn >= 0) return plan.seenTurn;
     return Math.max(0, countTurns(chat) - arcBaseOf(plan));
   }
@@ -1152,6 +1261,7 @@
     if (!room || !chat || chatUnread(chat)) return null;
     const prev = await loadArcPlan(room);
     if (!prev) return null;
+    if (isArcPaused(prev)) return prev; // v3.2.1 일시정지 중에는 자유 플레이 턴으로 아크 진행 턴(seenTurn)을 덮어쓰지 않음
     const t = Math.max(0, countTurns(chat) - arcBaseOf(prev));
     if (prev.seenTurn === t) return prev;
     const plan = Object.assign({}, prev, { seenTurn: t });
@@ -1201,6 +1311,9 @@
     const plan = Object.assign({ v: 1, meta: {}, createdAt: Date.now() }, prev || {}, { baseTurn: Math.max(0, turns | 0), rebasedAt: Date.now(), legacyStart: false }); // 다시 잡으면 시작한 때를 앎(11-06)
     delete plan.carry; // v3.0.0 9단계: 다시 시작하면 앞 채팅방에서 이어 세던 턴도 처음으로(이월 턴이 없던 진행 키는 꼴이 그대로)
     delete plan.seenTurn; // 11-15(점3): 적어 둔 아크 턴도 지움(다시 시작한 때의 아크 턴은 0 = 값이 없을 때의 셈과 같음 · 다음 응답 뒤에 다시 적힘)
+    // v3.2.1 다시 시작하면 일시정지 상태와 누적 보정도 초기화
+    delete plan.pausedOffset; delete plan.paused; delete plan.pausedAt; delete plan.pausedArcTurn; delete plan.pausedChapter; delete plan.pausedUsedCues; delete plan.resumeNotice;
+    if (plan.guide === false) delete plan.guide;
     await saveArcPlan(room, plan);
     return plan;
   }
@@ -1232,11 +1345,12 @@
   // 그 턴의 자리 — 진행 가이드와 같은 셈(arcGuideForNow · arcGuideText): 스위치가 켜졌고 · 챕터 모양으로 읽히고 · 아크 턴이 1 이상이고 · 지금 챕터가 있을 때만 챕터 번호
   //   arcPosition은 0턴을 1턴으로 올려 잡으므로 「1 이상」을 따로 봄 · 챕터 사이 빈 턴은 앞 챕터(진행 가이드와 같음)
   function arcSpotOf(arcText, plan, turns) {
-    if (!(arcText && String(arcText).trim())) return { arcTurn: null, chapter: null, nextChapter: null };
+    if (!(arcText && String(arcText).trim())) return { arcTurn: null, chapter: null, nextChapter: null, paused: false };
     const parsed = parseArcCells(arcText);
-    const t = (turns | 0) - arcBaseOf(plan);
-    const out = { arcTurn: t, chapter: null, nextChapter: null };
-    if (!arcGuideOn(plan, parsed)) return out;
+    const paused = isArcPaused(plan, parsed);
+    const t = paused ? arcEffectiveTurn(plan, turns, parsed) : ((turns | 0) - arcBaseOf(plan));
+    const out = { arcTurn: t, chapter: null, nextChapter: null, paused };
+    if (paused || !arcGuideOn(plan, parsed)) return out;
     if (parsed.source !== 'v3' && parsed.source !== 'parsed') return out;
     const at = (x) => {
       if (!(x >= 1)) return null;
@@ -1261,7 +1375,7 @@
     const guide = hasArcGuide(formated);
     await state.storage.setItem(ACTIVE_PREFIX + rk, {
       v: 1, turn: turns, chatId: (room.input && room.input.chatId != null) ? room.input.chatId : null, at: Date.now(),
-      guide, ooc, arcTurn: spot.arcTurn, chapter: guide ? spot.chapter : null, nextChapter: spot.nextChapter,
+      guide, ooc, paused: !!spot.paused, arcTurn: spot.arcTurn, chapter: guide ? spot.chapter : null, nextChapter: spot.nextChapter,
     });
   }
   // 화면에서 스토리 아크 · 큐시트를 저장할 때 적음(saveArc · saveArcPlan · saveCues의 끝) — 화면이 보고 있는 채팅방만(그 방의 입력 수를 셀 수 있을 때)
@@ -1279,7 +1393,7 @@
       const guide = same ? prev.guide === true : false;
       await state.storage.setItem(ACTIVE_PREFIX + rk, {
         v: 1, turn: turns, chatId: (same && prev.chatId != null) ? prev.chatId : null, at: Date.now(),
-        guide, ooc: same ? prev.ooc === true : false, arcTurn: spot.arcTurn, chapter: guide ? spot.chapter : null, nextChapter: spot.nextChapter,
+        guide, ooc: same ? prev.ooc === true : false, paused: !!spot.paused, arcTurn: spot.arcTurn, chapter: guide ? spot.chapter : null, nextChapter: spot.nextChapter,
       });
     } catch (e) { /* 표시를 적지 못해도 저장은 그대로 */ }
   }
@@ -1484,6 +1598,7 @@
     delete it.sentChatId; delete it.putAt; delete it.putPrev; // 채팅에 넣은 큐 살피기는 넣은 뒤에 다시 적음(notePutCue)
     await saveCues(room, list);
     if (state.env && state.env.room === room) state.cues = list;
+    if (state.arcPauseWarnClosed) delete state.arcPauseWarnClosed[room]; // v3.2.1 정지 중 새 큐 소모 시 경고 다시 표시
     return prev;
   }
   // 보내지 못했을 때 사용 표시를 보내기 전 값으로(그사이 다른 칸이 바뀌었어도 CUE_USE_KEYS 칸만 · 저장소에서 다시 읽어)
@@ -4286,10 +4401,18 @@
     if (arcModel) {
       // 11-10: 아크 밖의 자리는 자료 머리의 [MACROS] 줄이 정하므로 끝 구절 「anywhere else, call the character as usual」을 뺌(스위치가 꺼져 있으면 전의 글 그대로)
       const userNote = 'In the arc, {{user}} is written literally and means the user\'s character (' + userName + '). Keep it as {{user}} when you write or revise the arc' + (keepMacros ? '.' : '; anywhere else, call the character as usual.');
+      // v3.2.1 아크를 받아오는 모든 AD 모델 호출에 현재 스토리 아크 진행/일시정지 상태를 함께 알림
+      let arcPlanCtx = opts.arcPlan !== undefined ? opts.arcPlan : state.arcPlan;
+      if (opts.arcPlan === undefined && env && env.room && (!state.env || state.env.room !== env.room)) {
+        try { arcPlanCtx = await loadArcPlan(env.room); } catch (e) { arcPlanCtx = null; }
+      }
+      const arcCueCtx = Array.isArray(opts.cues) ? opts.cues : state.cues;
+      const arcStatusNote = arcContextStatusLine(parseArcCells(arcSrc), arcPlanCtx, countTurns(chat), arcCueCtx);
       parts.push('[STORY ARC (the Director\'s plan for this chat — written by the Director)]');
+      if (arcStatusNote) parts.push(arcStatusNote);
       parts.push(userNote);
       parts.push(arcModel);
-      brk.arc = estTokens(arcModel) + estTokens(userNote);
+      brk.arc = estTokens(arcModel) + estTokens(userNote) + estTokens(arcStatusNote);
       parts.push('');
     }
 
@@ -5238,8 +5361,37 @@
   // ---- v3.0.0 3단계 진행 가이드(채팅 모델에 지금 챕터를 끼움 · 설계 = 개발 기록 「3단계 진행 가이드 주입」 표) ----
   // 스위치(11-05 결정 #4 · 자리와 저장은 11-06 Claude가 고름): 채팅마다 진행 키의 guide 칸 · 값이 없으면 챕터 모양 아크는 켬, 옛 글(N단계 · 칸 없음)은 끔
   function arcGuideOn(plan, parsed) {
+    if (isArcPaused(plan, parsed)) return false;
     if (plan && typeof plan.guide === 'boolean') return plan.guide;
     return !!(parsed && parsed.source === 'v3');
+  }
+  // v3.2.1 AD 공용 컨텍스트([STORY ARC])에 넣는 현재 아크 상태 줄 (진행 중 · 일시정지 · 비활성)
+  function arcContextStatusLine(parsed, plan, turns, cues) {
+    if (!parsed) return '';
+    if (isArcPaused(plan, parsed)) {
+      const info = arcPauseInfo(plan, parsed, turns, cues);
+      const loc = [];
+      if (info && info.pausedChapter != null) loc.push('chapter ' + info.pausedChapter);
+      if (info && info.pausedArcTurn != null) loc.push('arc turn ' + info.pausedArcTurn);
+      const where = loc.length === 2 ? (' at ' + loc[0] + ' (' + loc[1] + ')') : (loc.length === 1 ? (' at ' + loc[0]) : '');
+      const el = (info && info.elapsed > 0) ? (' — +' + info.elapsed + ' free-play turn(s) elapsed since pause') : '';
+      const cu = (info && info.cuesUsedDuringPause > 0) ? (', ' + info.cuesUsedDuringPause + ' queued cue(s) used during pause') : '';
+      return 'Status: PAUSED by the Director' + where + el + cu
+        + '. The Director paused story arc progression and pacing guide to enjoy free-play right now; treat [STORY ARC] as background context and do NOT push the conversation back onto arc beats unless the Director asks.';
+    }
+    if (arcGuideOn(plan, parsed)) {
+      const a = Number.isInteger(turns) ? Math.max(0, turns - arcBaseOf(plan)) : null;
+      if (a === 0) return 'Status: ACTIVE (story arc & pacing guide are running — arc turn 1 begins on the next user input).';
+      if (a != null && (parsed.source === 'v3' || parsed.source === 'parsed')) {
+        const pos = arcPosition(parsed.cells, a);
+        if ((pos.kind === 'in' || pos.kind === 'gap') && pos.cell) {
+          return 'Status: ACTIVE (story arc & pacing guide are running — currently at chapter ' + pos.cell.n + ', arc turn ' + a + ').';
+        }
+        if (pos.kind === 'past') return 'Status: ACTIVE (past the last planned chapter — arc turn ' + a + '; treat the completed arc as background).';
+      }
+      return 'Status: ACTIVE (story arc & pacing guide are running).';
+    }
+    return 'Status: INACTIVE (pacing guide off — background reference only).';
   }
   // 머리 두 줄 = 끼운 블록을 알아보는 표식(같은 요청이 치환기를 다시 지나도 두 번 넣지 않게 · 회의 기억과 같은 방식)
   //   머리글 「Active Pacing Guide」 = 10-24 ③ ⓐ 팁글(186611583)이 쓰던 머리글 · 채팅 모델이 읽는 글에 플러그인 안 이름은 넣지 않는다
@@ -5434,6 +5586,15 @@
     return (c >= 0xAC00 && c <= 0xD7A3 && (c - 0xAC00) % 28) ? '이에요' : '예요';
   }
   function arcTurnText(parsed, plan, turns) {
+    if (isArcPaused(plan, parsed)) {
+      const info = arcPauseInfo(plan, parsed, turns, null);
+      const unit = !parsed ? '' : (parsed.source === 'v3' ? '챕터' : (parsed.source === 'parsed' ? '단계' : ''));
+      const where = (info && info.pausedChapter != null && unit)
+        ? (info.pausedChapter + unit + (info.pausedArcTurn != null ? ' ' + info.pausedArcTurn + '턴째에서 멈춤' : '에서 멈춤'))
+        : (info && info.pausedArcTurn != null ? ('아크 ' + info.pausedArcTurn + '턴째에서 멈춤') : '스토리 아크가 일시정지 중이에요');
+      const el = (info && info.elapsed > 0) ? (' | 정지 후 +' + info.elapsed + '턴 경과') : '';
+      return where + el;
+    }
     const base = arcBaseOf(plan);
     const a = Math.max(0, turns - base);
     const now = a ? '지금 아크 ' + a + '턴째예요' : '다음 입력이 아크 1턴째예요';
@@ -5904,8 +6065,7 @@
   const cueShortToast = (n) => ' 스토리 아크의 마지막 턴까지는 ' + n + '개가 더 필요해요.';
   const cueShortLine = (n) => '스토리 아크의 마지막 턴까지 큐가 ' + n + '개 더 필요해요. 「이어서 생성하기」로 만들 수 있어요.';
   function cueArcPlanOf(kind, cells, turns) {
-    const base = arcBaseOf(state.arcPlan);
-    const now = Math.max(0, turns - base);
+    const now = arcEffectiveTurn(state.arcPlan, turns);
     const unsent = kind === 'more' ? (state.cues || []).filter((c) => !(c.done || c.sentAt)).length : 0;
     const from = now + unsent + 1;
     const last = Math.max(...cells.map((c) => c.end));
@@ -5926,10 +6086,13 @@
   // 큐 작성 지침의 아크 줄(p = cueArcPlan 결과)
   function cueArcLines(p, kind) {
     if (!p) return ["Follow the story arc and the current footage. Respect the Director's request below (pace, count, density). Default 6–8 cues if unspecified."];
+    const pauseNote = isArcPaused(state.arcPlan)
+      ? ['Note: The story arc is currently PAUSED at arc turn ' + p.now + '. Write cues starting from this paused point so they bridge cleanly from the recent footage when the Director resumes.']
+      : [];
     if (p.past) return [
       "The story has gone past the last turn of the Director's story arc (arc turn " + p.last + '). From here the arc is background only: continue the story freely and inventively from the current footage.',
       "Respect the Director's request below (pace, count, density). Default 6–8 cues if unspecified.",
-    ];
+    ].concat(pauseNote);
     const label = (c) => c.n + '챕터' + ((c.part && c.part !== 'body') ? ' · ' + ARC_PART_LABEL[c.part] : '');
     const span = (a, b) => (a === b ? 'arc turn ' + a : 'arc turns ' + a + '–' + b);
     return [
@@ -5939,7 +6102,7 @@
       ...p.cells.map((c) => '- ' + label(c) + ' (' + span(c.start, c.end) + '): 주요 사건: ' + (c.task || '') + (c.advance ? ' / 챕터 완료 조건: ' + c.advance : '')),
       "Within a chapter, spread its task over its turns and let the chapter's last turn bring about its 챕터 완료 조건. Do not start a later chapter early or skip one. If the footage stands somewhere else, steer it back toward this chapter from where it is now.",
       "If the Director's request below gives another count or pace, follow the request.",
-    ];
+    ].concat(pauseNote);
   }
 
   // v3.0.0 4단계 급발진 방지 OOC 지침(11-05 결정 #5 · 11-06 #17 · 이름 = 11-07 결정 #38) — 큐를 쓰는 호출(작성 · 이어서 생성)이 큐마다 함께 씀(호출을 늘리지 않음) · 주인공 = {{user}}(결정 #3)
@@ -6462,6 +6625,7 @@
     state.cueBusy = true;
     state.cueBusyKind = 'realign';
     state.cueRealign = null;
+    try { await dismissArcResumeNotice(room); } catch (e) { /* 무시 */ }
     failKeepClear('cue', room); // 11-15 남는 실패 줄: 다시 맡기면 앞 실패 글을 걷음
     render();
     let note = '';
@@ -6762,7 +6926,11 @@
     // 11-11 검토 반영: 「지금 N챕터」 줄도 글만 바꿔 끼움(정기 점검이 스토리 아크를 고친 뒤 · 줄이 새로 생기거나 사라지는 것은 다음에 다시 그릴 때)
     const arcLine = wrap.querySelector('.ghMArcLine');
     const arcLineTxt = arcLine ? arcNowLine() : '';
-    if (arcLine && arcLineTxt) arcLine.textContent = arcLineTxt;
+    if (arcLine && arcLineTxt) {
+      const arcTextEl = arcLine.querySelector && arcLine.querySelector('.ghMArcText');
+      if (arcTextEl) arcTextEl.textContent = arcLineTxt;
+      else arcLine.textContent = arcLineTxt;
+    }
     queueMiniResize();
     return true;
   }
@@ -7622,10 +7790,21 @@
   // 지금 아크 턴 줄 — 챕터 모양 아크면 계획상 그 턴의 챕터도 · 지금 턴을 모르면 줄 없음 · 시작 턴은 진행 키(다시 시작한 아크면 그때부터)
   function arcCheckNowLine(arcText, plan, turnsNow) {
     if (!Number.isInteger(turnsNow)) return null;
+    const parsed = parseArcCells(arcText || '');
+    if (isArcPaused(plan, parsed)) {
+      const info = arcPauseInfo(plan, parsed, turnsNow, null);
+      const loc = [];
+      if (info && info.pausedChapter != null) loc.push('chapter ' + info.pausedChapter);
+      if (info && info.pausedArcTurn != null) loc.push('arc turn ' + info.pausedArcTurn);
+      const where = loc.length === 2 ? (' at ' + loc[0] + ' (' + loc[1] + ')') : (loc.length === 1 ? (' at ' + loc[0]) : '');
+      const el = (info && info.elapsed > 0) ? (' with +' + info.elapsed + ' free-play turn(s) elapsed since pause') : '';
+      return 'The story arc is currently PAUSED by the Director' + where + el
+        + '. Account for what happened during the paused turns and note how the remaining chapters and cue sheet should be adjusted when resuming.'
+        + (plan && plan.carry > 0 ? ' ' + arcCarryLine(plan.carry) : '');
+    }
     const base = arcBaseOf(plan);
     const t = Math.max(0, turnsNow - base);
     if (t < 1) return 'The arc has not started yet: arc turn 1 is the next user input.';
-    const parsed = parseArcCells(arcText || '');
     const pos = parsed.source === 'v3' ? arcPosition(parsed.cells, t) : null;
     const where = !pos ? ''
       : ((pos.kind === 'in' || pos.kind === 'gap') && pos.cell) ? ' — by the plan, this turn falls in chapter ' + pos.cell.n + ' (turns ' + pos.cell.start + '~' + pos.cell.end + ')'
@@ -7766,7 +7945,7 @@
     const hookMode = parseArcCells(c.arcText || '').source === 'v3';
     const base = arcBaseOf(c.plan);
     // 10-25 결정 #1: 아크 점검도 로어북 전체 · 7c 결정 B13: c.recentCount = 정기 점검이 읽을 대화 수(없으면 설정의 최근 RP 대화 포함 수 · 직접 점검은 넘기지 않음)
-    const ctx = await buildContextBlock({ rpMaster: true, arcText: c.arcText, env: c.env, cues: c.cues, recentCount: c.recentCount, turnBase: hookMode ? base : null, firstMessage: hookMode });
+    const ctx = await buildContextBlock({ rpMaster: true, arcText: c.arcText, arcPlan: c.plan, env: c.env, cues: c.cues, recentCount: c.recentCount, turnBase: hookMode ? base : null, firstMessage: hookMode });
     // v3.1.0 LD 연동 ④: 점검하는 채팅에서 LD가 켜져 있는지 읽어 깃발을 켬(바로 아래의 arcCheckTask가 읽고 끔 · 사이에 기다림 없음) · 읽지 못하면 지금 글 그대로
     let ldForCheck = false;
     try {
@@ -7823,6 +8002,7 @@
     const tok = ++state.arcCheckTok;
     callStart('check', tok, room);
     state.arcCheckBusy = true;
+    try { await dismissArcResumeNotice(room); } catch (e) { /* 무시 */ }
     failKeepClear('arc', room); // 11-15 남는 실패 줄: 다시 맡기면 앞 실패 글을 걷음
     render();
     let failMsg = null;
@@ -7833,7 +8013,7 @@
       // 7단계 검토 반영(A12): 자료의 아크 = 점검을 누른 때의 아크(점검한 아크 지문과 같은 글) · 7c: 호출은 정기 점검과 같은 함수(arcCheckCall)
       // 11-15 QA 3라운드 전 보완(1라운드 발견 ④): 점검한 때의 아크 턴을 점검 기록에 함께 적음(arcTurn) — 「턴 수로는 지금 …」 줄을 이 턴에 머물러 있을 때만 보이게(arcGapTurn)
       const turnsAt = await chatTurnsNow(env);
-      const arcTurnAt = Math.max(0, turnsAt - arcBaseOf(planAt));
+      const arcTurnAt = arcEffectiveTurn(planAt, turnsAt);
       const cut = await arcCheckCall({ env, room, arcText: arcAt, plan: planAt, turnsNow: turnsAt, known: arcStateFor(state.arcState, planAt).hookNames || [] }); // 7f known = 전에 적은 떡밥 이름
       // v3.0.0 7단계: 점검한 아크 지문 · 아크 구분(점검 반영 각색은 그 아크 · 그 시작점 그대로일 때만 · 검토 반영 A16)
       // 검토 반영(B12): 판정도 점검 기록에 함께 남김(새로고침 뒤에도 [적용] 한 번에 같이 · 결정 #24) · 적용하거나 버리면 verdictDone
@@ -8638,6 +8818,10 @@
         plan.baseTurn = turnsNow;
         if (carry > 0) plan.carry = carry; else delete plan.carry;
         if (carry > 0) plan.seenTurn = carry; else delete plan.seenTurn; // 11-15(점3): 이 채팅방에 적어 둘 아크 턴 = 이월 턴(다음 입력이 그다음 턴 · 그 채팅방의 값을 그대로 옮기지 않음)
+        // v3.2.1 가져온 방의 일시정지 오프셋/알림을 새 채팅방 기준으로 정규화
+        delete plan.pausedOffset; delete plan.pausedUsedCues; delete plan.resumeNotice;
+        if (isArcPaused(plan0)) { plan.paused = true; plan.guide = false; plan.pausedAt = turnsNow; plan.pausedArcTurn = carry; }
+        else { delete plan.paused; delete plan.pausedAt; delete plan.pausedArcTurn; delete plan.pausedChapter; }
         plan.from = { room: src, name: found.name, at: Date.now() };
         const st0 = await loadArcState(src);
         await commitArc(room, arc, { plan }); // 스토리 아크 글을 바꾸는 길은 commitArc 하나(글과 진행 키를 그 판으로 쓰는 갈래)
@@ -10094,10 +10278,16 @@
     .ghArcRestartBtn::after { content: ''; position: absolute; left: 0; right: 0; top: -5px; bottom: -5px; } /* 그려진 크기는 그대로 · 누르는 자리만 위아래로 넓힘(휴대폰 엄지) */
     .ghArcRestartBtn:hover { border-color: currentColor; color: inherit; }
     .ghArcNote { font-size: 12px; color: var(--ghSub); line-height: 1.5; } /* 11-05 늘 보이는 안내 한 줄(시작점 · 챕터로 나누기 · 마우스 올림 설명 대신) */
-    .ghArcPaceRow { display: flex; align-items: flex-start; gap: 10px; } /* 11-06 3단계 진행 가이드 스위치 줄(결정 #4) */
+    .ghArcPaceRow { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 12px; border: 1px solid var(--ghBorder); border-radius: 10px; background: var(--ghCard); padding: 8px 10px 8px 14px; } /* v3.2.1 진행 가이드 · 일시정지 통합 컨트롤 바 */
+    .ghArcPaceRow.ghArcPacePaused { border-color: #b5834388; background: #b5834318; }
     .ghArcAsking .ghArcPaceRow { display: none; } /* 11-06 다시 시작 확인 칸이 떠 있는 동안은 접음(휴대폰 폭에서 아래 버튼 줄이 30px 밀리던 것 · qa_run 실측) */
-    .ghArcPaceText { display: flex; flex-direction: column; gap: 2px; min-width: 0; padding-top: 1px; }
+    .ghArcPaceText { display: flex; flex-direction: column; gap: 2px; flex: 1 1 200px; min-width: 0; }
     .ghArcPaceName { font-size: 13px; font-weight: 600; }
+    .ghArcPacePaused .ghArcPaceName { color: #b58343; }
+    .ghArcPaceBtn { flex: 0 0 auto; margin-left: auto; border: 1px solid #b5834388; background: #b583431c; color: #b58343; border-radius: 999px; padding: 5px 12px; font-size: 12px; font-weight: 600; cursor: pointer; white-space: nowrap; }
+    .ghArcPaceBtn:hover { border-color: #b58343; }
+    .ghArcPaceBtn.ghAccent { background: #a4707e; border-color: #a4707e; color: #fff; }
+    .ghArcPaceBtn:disabled { opacity: .45; cursor: default; }
     .ghArcCh { border-radius: 8px; margin: 2px -6px; padding: 2px 6px; } /* 11-06 결정 #14 글 상자 챕터 묶음 */
     /* 11-10 「복선과 비밀」 접은 줄 · 펼친 머리(글 상자 안 · 글의 끝 · 본문과 함께 스크롤) — 버튼은 「1챕터부터 다시 시작」과 같은 꼴 · 좁아서 다음 줄로 내려가면 오른쪽 끝 */
     .ghArcFold { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; font-size: 12.5px; color: var(--ghSub); margin: 10px 6px 6px; padding-top: 10px; border-top: 1px dashed var(--ghBorder); }
@@ -10106,12 +10296,24 @@
     h4.ghH.ghArcLedgerHead { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-top: 14px; padding-top: 10px; border-top: 1px dashed var(--ghBorder); }
     .ghArcLedgerHead .ghArcRestartBtn { font-weight: 400; flex: 0 0 auto; }
     .ghArcChNow { background: #a4707e1f; }
+    .ghArcChNow.ghArcChPaused { background: #b583431a; border: 1px dashed #b5834377; }
     .ghArcChPast { opacity: .55; }
     .ghArcBadge { display: inline-block; margin-left: 6px; padding: 0 7px; border: 1px solid var(--ghBorder); border-radius: 999px; font-size: 11px; font-weight: 600; line-height: 18px; color: var(--ghSub); vertical-align: middle; white-space: nowrap; }
     .ghArcBadgeNow { color: #a4707e; border-color: #a4707e; }
     .ghArcBadgeStop { color: #a4707e; border-color: #a4707e; border-style: dashed; }
+    .ghArcBadgePause { color: #b58343; background: #b583431c; border-color: #b5834388; margin-left: 0; margin-right: 6px; }
+    .ghArcCh .ghArcBadgePause { margin-left: 6px; margin-right: 0; }
     .ghArcBadgeDone { color: #fff; background: #a4707e; border-color: #a4707e; } /* v3.0.0 7d 턴 줄 「완주」(아크의 상태 · 늘 보임) */
-    .ghMArcLine { flex: 0 0 auto; border-top: 1px solid var(--ghBorder); background: var(--ghCard); padding: 6px 11px; font-size: 12px; color: var(--ghSub); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; } /* 11-06 결정 #14 팝오버 아래쪽 한 줄 */
+    .ghMArcLine { flex: 0 0 auto; display: flex; align-items: center; justify-content: space-between; gap: 8px; border-top: 1px solid var(--ghBorder); background: var(--ghCard); padding: 6px 10px 6px 11px; font-size: 12px; color: var(--ghSub); } /* v3.2.1 팝오버 아래쪽 아크 줄 + 원클릭 일시정지 버튼 */
+    .ghMArcLine.ghMArcPaused { border-top-color: #b5834366; border-left: 3px solid #b58343; background: #b5834318; color: #b58343; font-weight: 600; }
+    .ghMArcText { flex: 1 1 0; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .ghMArcBtn { flex: 0 0 auto; border: 1px solid var(--ghBorder); background: var(--ghBtnBg); color: inherit; border-radius: 999px; padding: 2px 9px; font-size: 11.5px; font-weight: 600; cursor: pointer; white-space: nowrap; }
+    .ghMArcBtn:hover { border-color: #a4707e; }
+    .ghMArcBtn.ghAccent { background: #a4707e; border-color: #a4707e; color: #fff; }
+    .ghArcNudge.ghArcPauseWarn { border-color: #c0564e77; background: #c0564e14; }
+    .ghArcNudge.ghArcPauseWarn .ghArcNudgeText { color: #c0564e; }
+    .ghArcNudge.ghArcPauseResume { border-color: #a4707e88; }
+    .ghArcNudgeBtns { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-left: auto; flex: 0 0 auto; }
     /* 11-05 글 상자 위 다시 시작 칸 — 설명(또는 확인 문장)과 버튼을 한 칸에 · 버튼 묶음은 늘 칸의 오른쪽 끝(좁으면 문장 아래 오른쪽) */
     .ghArcRestart { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; border: 1px solid var(--ghBorder); border-radius: 10px; background: var(--ghCard); padding: 8px 10px 8px 14px; margin-top: 4px; }
     .ghArcRestartText { flex: 1 1 240px; min-width: 0; font-size: 12.5px; color: var(--ghSub); line-height: 1.5; }
@@ -10460,6 +10662,7 @@
     .ghPill:hover { border-color: #a4707e; }
     .ghPillLabel { flex: 1 1 auto; text-align: center; cursor: pointer; white-space: nowrap; }
     .ghPillDot { position: absolute; top: 7px; right: 12px; width: 8px; height: 8px; border-radius: 50%; background: #a4707e; pointer-events: none; } /* v3.0.0 7d 완주 점(알약 크기 그대로) */
+    .ghPillPause { position: absolute; top: 7px; right: 12px; width: 8px; height: 8px; border-radius: 50%; background: #b58343; pointer-events: none; } /* v3.2.1 일시정지 점(완주 점과 클래스 분리) */
     /* 드래그는 이 손잡이에서만 시작한다 — 본체를 잡고 끌면 클릭과 뒤엉킨다(기획자님 08-26) */
     .ghGrip { flex: 0 0 auto; width: 26px; align-self: stretch; display: inline-flex; align-items: center; justify-content: center; color: var(--ghSub); font-size: 14px; cursor: grab; user-select: none; touch-action: none; -webkit-user-select: none; -webkit-touch-callout: none; -webkit-tap-highlight-color: transparent; }
     .ghGrip:hover { color: #a4707e; }
@@ -10518,6 +10721,12 @@
     .ghMNotiHead { display: flex; align-items: center; gap: 8px; padding: 8px 11px; cursor: pointer; font-size: 12px; }
     .ghMNotiNum { flex: 0 0 auto; min-width: 21px; height: 21px; border-radius: 999px; background: #6f8fb5; color: #fff; font-size: 11px; display: inline-flex; align-items: center; justify-content: center; }
     .ghMNotiLeft { flex: 0 0 auto; height: 21px; padding: 0 8px; border: 1px dashed var(--ghSub); border-radius: 999px; color: var(--ghSub); font-size: 11px; font-weight: 600; line-height: 19px; white-space: nowrap; } /* 11-15 팝오버 다음 큐 줄의 「남음」 표시(번호 뒤 · 큐시트 탭의 표시와 같은 점선) */
+    .ghMNotiPause { border-color: #b5834388; color: #b58343; } /* v3.2.1 아크 일시정지 중 큐 줄 배지 */
+    .ghMPauseNoti .ghMNotiHead { cursor: default; flex-wrap: wrap; gap: 6px; padding: 7px 11px; }
+    .ghMPauseNoti .ghMNotiTitle { white-space: normal; overflow: visible; text-overflow: clip; line-height: 1.45; word-break: keep-all; color: inherit; }
+    .ghMPauseWarn { border-top-color: #c0564e66; background: #c0564e14; }
+    .ghMPauseWarn .ghMNotiTitle { color: #c0564e; font-weight: 600; }
+    .ghMPauseActs { display: inline-flex; align-items: center; gap: 4px; margin-left: auto; flex: 0 0 auto; }
     .ghMNotiTitle { flex: 1 1 0; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--ghSub); }
     .ghMNotiBody { padding: 0 11px 11px; font-size: 12.5px; line-height: 1.65; max-height: 168px; overflow-y: auto; white-space: pre-wrap; user-select: text; -webkit-user-select: text; }
     .ghMDone .ghMNotiTitle { color: #a4707e; font-weight: 600; } /* v3.0.0 7d 완주 알림 머리 */
@@ -10729,10 +10938,10 @@
   //   ✕가 있던 자리에 「다듬어줘」 · 「물어보기」 · 「전송」이 놓임(화면 시험판 실측 · 팝오버 폭 320 ~ 384) → 같은 자리를 빠르게 두 번 누르면 모델 호출이나 전송이 나감
   //   → 닫은 직후 잠깐은 그 버튼들의 누름을 받지 않음(큐시트 삭제 확인 줄의 10-09 전례와 같은 종류 · 그쪽은 자리를 옮겼고 여기는 닫기 버튼의 자리를 지키려고 시간으로 막음)
   const MINI_TAP_GUARD_MS = 600;
-  const MINI_TAP_GUARDED = ['mini-input-go', 'mini-advice', 'mini-cue-send', 'mini-input-send'];
+  const MINI_TAP_GUARDED = ['mini-input-go', 'mini-advice', 'mini-cue-send', 'mini-input-send', 'mini-arc-pause-toggle', 'mini-arc-check', 'mini-cue-realign'];
   // 11-15(3라운드 준비에서 나온 흠): 누른 일을 하기 전에 채팅방을 한 번 더 확인하는 팝오버 버튼(roomWatchOnce) —
   //   채팅으로 보내거나(큐 [전송] · 인풋 도우미 [전송]) · 이 채팅방의 큐에 사용 표시를 적거나(큐 [복사]) · 이 채팅방의 자료로 모델을 부르는 것([물어보기] · [다듬어줘])
-  const MINI_ROOM_GUARDED = ['mini-cue-send', 'mini-cue-copy', 'mini-advice', 'mini-input-go', 'mini-input-send'];
+  const MINI_ROOM_GUARDED = ['mini-cue-send', 'mini-cue-copy', 'mini-advice', 'mini-input-go', 'mini-input-send', 'mini-arc-pause-toggle', 'mini-arc-check', 'mini-cue-realign'];
   function cueOutClosed(list) {
     const seen = state.cueOpts && Array.isArray(state.cueOpts.outClosed) ? state.cueOpts.outClosed : null;
     return !!seen && list.every((c) => c && seen.indexOf(c.id) >= 0);
@@ -10757,11 +10966,14 @@
     const open = state.cueNotiOpen;
     // 11-10 기획자님 결정: 접힌 줄의 한 줄 미리보기 = 숨김 OOC를 뺀 본문만(펼친 본문에는 지금처럼 숨김 OOC도 보임)
     const preview = splitCueOoc(cue.text || '').body.replace(/\s+/g, ' ').trim().slice(0, 40);
+    const arcPausedForCue = !!(state.arc && state.arc.trim() && isArcPaused(state.arcPlan, parseArcCells(state.arc)));
+    const cueLeft = cueLeftNow();
     let out = '<div class="ghMNoti ghMCue">'; // ghMCue = 이 자리의 줄(다음 차례 큐 · 「큐를 모두 썼어요」)만 가리키는 이름 — 바꿔 끼울 때 위의 완주 알림(같은 ghMNoti 틀)을 잡지 않게
     out += '<div class="ghMNotiHead" data-action="mini-noti">'
       + '<span class="ghMNotiNum">' + (idx + 1) + '</span>'
       // 11-15 「남음」(기획자님 「이 꼴로 넣어 줘」): 스토리 아크가 끝난 뒤에 남은 큐면 번호 뒤에 표시 · 「전송」 · 「복사」는 그대로(쓸지는 사용자가 정함)
-      + (cueLeftNow() ? '<span class="ghMNotiLeft" title="스토리 아크가 끝난 뒤에 남은 큐예요">남음</span>' : '')
+      + (cueLeft ? '<span class="ghMNotiLeft" title="스토리 아크가 끝난 뒤에 남은 큐예요">남음</span>'
+        : (arcPausedForCue ? '<span class="ghMNotiLeft ghMNotiPause" title="스토리 아크가 일시정지 중이에요. 큐를 보내면 아크와 어긋날 수 있어요">정지 중</span>' : ''))
       + '<span class="ghMNotiTitle">' + (open ? '다음 차례 큐' : esc(preview || '(빈 큐)')) + '</span>'
       // 11-10 기획자님 말씀 「전송과 복사기능이 존재하는 곳에선, 전송 - 복사 순으로 순서 맞출것」(전에는 이 줄만 복사 · 전송 차례)
       + '<button class="ghMBtn" data-action="mini-cue-send" data-idx="' + idx + '">전송</button>' // v3.0.0 4단계 팝오버 보내기(11-05 결정 #12 이름 = 「전송」)
@@ -10846,7 +11058,8 @@
       + miniMenuHtml()
       + miniRelLineHtml() // v3.0.0 10단계 관계 탭 표시 줄(한 주 스케줄 · 오래 못 본 사람 · AD 의견 · 인풋 도우미 위 · 11-07 결정 #41)
       + '<div class="ghMBody">' + body + '</div>'
-      + miniArcLineHtml() // v3.0.0 3단계 「지금 N챕터 · N턴째 · 다음 M챕터」 한 줄(다음 차례 큐 줄 위 · 11-06 결정 #14)
+      + miniArcLineHtml() // v3.0.0 3단계 · v3.2.1 「지금 N챕터 | N턴째」 + 원클릭 일시정지/재개
+      + miniArcPauseNotiHtml() // v3.2.1 일시정지 경과·큐 불일치 및 재개 점검 권유 띠
       + miniNotiHtml()
       + '</div>';
   }
@@ -10855,10 +11068,15 @@
     // v3.0.0 7d 완주 점(결정 #22 「팝오버 최소화 상태에선 점 하나로 표시」) = 완주했고 알림을 닫지 않았고 그 뒤 팝오버를 열지 않았으면 · 알약 크기는 그대로
     const d = arcDoneNow();
     const dot = !!(d && !d.closed && !d.seen);
+    const parsed = (state.arc && state.arc.trim()) ? parseArcCells(state.arc) : null;
+    const pauseInfo = (!dot && parsed) ? arcPauseInfo(state.arcPlan, parsed, (state.env && Number.isInteger(state.env.turns)) ? state.env.turns : null, state.cues) : null;
+    const pauseTip = pauseInfo
+      ? ('스토리 아크 일시정지 중' + (pauseInfo.pausedChapter != null ? ' (' + pauseInfo.pausedChapter + '챕터' + (pauseInfo.pausedArcTurn != null ? ' ' + pauseInfo.pausedArcTurn + '턴째' : '') + (pauseInfo.elapsed > 0 ? ' · +' + pauseInfo.elapsed + '턴' : '') + ')' : ''))
+      : '';
     return '<div class="ghPill ghDragTarget" style="width:' + PILL_W + 'px;height:' + PILL_H + 'px;">'
       + '<span class="ghGrip" data-drag="1" title="잡고 옮길 수 있어요">≡</span>'
       + '<span class="ghPillLabel" data-action="mini-open">🎬 AD</span>' // 11-06 기획자님 「AD 부르기에서 부르기를 빼고 AD만 넣을까? 부피 차지하는걸 좀 최소화시켜보자」
-      + (dot ? '<span class="ghPillDot" title="' + esc(ARC_DONE_LINE) + '"></span>' : '')
+      + (dot ? '<span class="ghPillDot" title="' + esc(ARC_DONE_LINE) + '"></span>' : (pauseInfo ? '<span class="ghPillPause" title="' + esc(pauseTip) + '"></span>' : ''))
       + '</div>';
   }
 
@@ -10893,7 +11111,8 @@
       // v3.0.0 10단계 관계 탭(11-07 결정 #43 · 이름 「관계」 · 자리 = 미등장 떡밥 바로 다음)
       + '<button class="ghTab' + (state.screen === 'rel' ? ' ghActive' : '') + '" data-action="tab-rel">관계</button>'
       // 11-10 기획자님 결정: 끝의 두 탭 = 스토리 아크 · 큐시트(만드는 순서와 같게) · 스토리 아크가 비어 있을 때 이름 뒤에 붙던 점 표시는 뺌
-      + '<button class="ghTab' + (arcActive ? ' ghActive' : '') + '" data-action="tab-arc">스토리 아크</button>'
+      + '<button class="ghTab' + (arcActive ? ' ghActive' : '') + '" data-action="tab-arc">스토리 아크'
+        + ((state.arc && state.arc.trim() && isArcPaused(state.arcPlan, parseArcCells(state.arc))) ? ' ⏸' : '') + '</button>'
       + '<button class="ghTab' + (state.screen === 'cue' ? ' ghActive' : '') + '" data-action="tab-cue">큐시트' + (state.cues && state.cues.length ? ' ' + state.cues.length : '') + '</button>'
       + '</div>';
   }
@@ -11111,7 +11330,7 @@
   //     챕터 표시를 붙일 수 없는 글(턴을 모름 · 챕터를 읽지 못한 글)도 묶음은 접어야 해서, 표시 여부(marks)와 조각 나누기를 따로 봄 · 옛 머리 이름(「장부」)의 묶음도 같음
   //     묶음의 끝 = 묶음 줄이 아닌 머리글 · 챕터/단계 머리 · 「필요한 턴」 줄(arcAppendHooks와 같은 규칙) → 그 줄부터는 접지 않는 보통 글
   //     편집 화면 · 각색 화면 · 수정안 나란히 보기 · 복사 · 파일 저장은 이 함수를 지나지 않아 글 전체가 그대로 나옴
-  function arcViewHtml(text, parsed, a, guideOn, ledgerOpen) {
+  function arcViewHtml(text, parsed, a, guideOn, ledgerOpen, paused) {
     const marks = !(a == null || !parsed || (parsed.source !== 'v3' && parsed.source !== 'parsed'));
     const headRe = !marks ? null : (parsed.source === 'v3' ? ARC_STAGE_HEAD : ARC_OLD_STAGE_HEAD);
     const norm = (l) => arcFold(String(l).replace(/\*\*/g, '').replace(/^\s*[-*•]\s+/, '').trim());
@@ -11121,7 +11340,7 @@
     const nowIdx = now ? parsed.cells.indexOf(now) : -1;
     // 「여기까지」를 붙이는 턴(11-06 결정 #33) = 진행 가이드가 넘어가는 조건을 이루고 멈추라고 한 턴(arcGuideText가 마지막 턴 · 빈 턴 문장을 넣는 턴)
     //   빈 턴은 늘 앞 챕터의 마지막 턴보다 뒤라(arcPosition) 비교 하나로 마지막 턴과 빈 턴이 함께 잡힘(11-06 되돌림 대조 G50)
-    const stopTurn = !!(guideOn && now && a >= now.end);
+    const stopTurn = !!(guideOn && !paused && now && a >= now.end);
     // 아크 0턴 = 아크 1턴의 자리(턴 줄 · 진행 가이드와 같은 기준 arcPosition(cells, 1) · 11-06 검토)
     const first = (marks && a < 1) ? currentCell(parsed.cells, 1) : null;
     const ledgerEnd = (f) => !ARC_LEDGER_LINE.test(f) && (/^#{1,4}(?:\s|$)/.test(f) || ARC_STAGE_HEAD.test(f) || ARC_OLD_STAGE_HEAD.test(f) || /^필요한\s*턴/.test(f));
@@ -11161,22 +11380,31 @@
       // 11-09 · 11-10 기획자님 결정: 배지 = 「지금 N턴째」 · 「다음 챕터」(옛 단계 모양 글은 「다음 단계」) · 「이번 턴은 여기까지」(챕터 완료 조건 줄 끝 · 옛 이름표 「넘어가는 조건」 줄도)
       const stopAt = (isNow && stopTurn) ? lines.findIndex((l, i) => i > 0 && /^(?:챕터\s*완료\s*조건|넘어가는\s*조건)\s*[:：]/.test(norm(l))) : -1;
       if (stopAt > 0) lines[stopAt] += ' ' + MARK.stop;
+      const nowBadge = paused ? badge('⏸ ' + a + '턴째 정지', 'ghArcBadgePause') : badge('지금 ' + a + '턴째', 'ghArcBadgeNow');
+      const firstBadge = paused ? badge('⏸ 일시정지', 'ghArcBadgePause') : badge('다음 입력부터', 'ghArcBadgeNow');
       const html = md(lines)
-        .split(MARK.now).join(badge('지금 ' + a + '턴째', 'ghArcBadgeNow'))
+        .split(MARK.now).join(nowBadge)
         .split(MARK.next).join(badge(parsed.source === 'v3' ? '다음 챕터' : '다음 단계'))
-        .split(MARK.first).join(badge('다음 입력부터', 'ghArcBadgeNow'))
+        .split(MARK.first).join(firstBadge)
         .split(MARK.stop).join(badge('이번 턴은 여기까지', 'ghArcBadgeStop'));
-      return '<div class="ghArcCh' + (isNow ? ' ghArcChNow' : '') + (isPast ? ' ghArcChPast' : '') + '">' + html + '</div>';
+      return '<div class="ghArcCh' + (isNow ? (' ghArcChNow' + (paused ? ' ghArcChPaused' : '')) : '') + (isPast ? ' ghArcChPast' : '') + '">' + html + '</div>';
     }).join('');
   }
 
-  // v3.0.0 3단계 팝오버 아래쪽 한 줄(11-06 결정 #14) — 「지금 2챕터 · 4턴째 · 다음 3챕터」 · 아크 0턴 = 「다음 입력부터 1챕터」 · 옛 글은 낱말만 「단계」
-  //   다음 차례 큐 줄 위 · 계획을 지났거나 지금 챕터를 모르면 줄을 내지 않음(7단계 완주 알림이 이 자리를 씀)
+  // v3.0.0 3단계 · v3.2.1 팝오버 아래쪽 한 줄 — 진행 중 「지금 2챕터 | 4턴째 | 다음 3챕터」 · 일시정지 「⏸ 2챕터 4턴째 정지 · +3턴」
   function arcNowLine() {
     if (!(state.arc && state.arc.trim()) || !state.env || !Number.isInteger(state.env.turns)) return '';
     const parsed = parseArcCells(state.arc);
     if (parsed.source !== 'v3' && parsed.source !== 'parsed') return '';
     const unit = parsed.source === 'v3' ? '챕터' : '단계';
+    if (isArcPaused(state.arcPlan, parsed)) {
+      const info = arcPauseInfo(state.arcPlan, parsed, state.env.turns, state.cues);
+      const where = (info && info.pausedChapter != null)
+        ? (info.pausedChapter + unit + (info.pausedArcTurn != null ? ' ' + info.pausedArcTurn + '턴째 정지' : ' 정지'))
+        : (info && info.pausedArcTurn != null ? ('아크 ' + info.pausedArcTurn + '턴째 정지') : '스토리 아크 정지 중');
+      const el = (info && info.elapsed > 0) ? (' · +' + info.elapsed + '턴') : '';
+      return '⏸ ' + where + el;
+    }
     const base = arcBaseOf(state.arcPlan);
     const a = Math.max(0, state.env.turns - base);
     if (a < 1) {
@@ -11193,7 +11421,49 @@
     const d = arcDoneNow();
     if (d && !d.closed) return miniArcDoneHtml(d);
     const txt = arcNowLine();
-    return txt ? '<div class="ghMArcLine">' + esc(txt) + '</div>' : '';
+    if (!txt) return '';
+    const parsed = parseArcCells(state.arc);
+    const paused = isArcPaused(state.arcPlan, parsed);
+    const btn = paused
+      ? '<button class="ghMArcBtn ghAccent" data-action="mini-arc-pause-toggle" title="멈춘 자리부터 스토리 아크를 이어서 진행해요">▶ 재개</button>'
+      : '<button class="ghMArcBtn" data-action="mini-arc-pause-toggle" title="스토리 아크와 진행 가이드를 잠깐 멈춰요">' + (state.miniNarrow ? '⏸ 정지' : '⏸ 일시정지') + '</button>';
+    return '<div class="ghMArcLine' + (paused ? ' ghMArcPaused' : '') + '"><span class="ghMArcText">' + esc(txt) + '</span>' + btn + '</div>';
+  }
+  // v3.2.1 팝오버 일시정지 경과·큐 불일치 및 재개 점검 권유 띠 (정지 중 큐 소모 즉시 / 3턴 이상 경과 / 재개 직후)
+  function miniArcPauseNotiHtml() {
+    if (!(state.arc && state.arc.trim()) || !state.env) return '';
+    const parsed = parseArcCells(state.arc);
+    if (parsed.source === 'whole') return '';
+    const room = state.env.room;
+    const rn = arcResumeNoticeOf(state.arcPlan);
+    if (rn && !isArcPaused(state.arcPlan, parsed)) {
+      const bits = [];
+      if ((rn.elapsed | 0) > 0) bits.push('+' + rn.elapsed + '턴 경과');
+      if ((rn.cuesUsedDuringPause | 0) > 0) bits.push('큐 ' + rn.cuesUsedDuringPause + '개 소모');
+      const hasUnsent = (state.cues || []).some((c) => c && !(c.done || c.sentAt));
+      return '<div class="ghMNoti ghMPauseNoti"><div class="ghMNotiHead">'
+        + '<span class="ghMNotiTitle">재개됨 · 정지 중 ' + esc(bits.join(' · ')) + ' — 아크·큐를 맞출까요?</span>'
+        + '<span class="ghMPauseActs">'
+        + '<button class="ghMBtn" data-action="mini-arc-check">점검</button>'
+        + (hasUnsent ? '<button class="ghMBtn" data-action="mini-cue-realign">큐 맞추기</button>' : '')
+        + '<button class="ghMBtn ghMIcon" data-action="mini-arc-resume-close" title="닫기">✕</button>'
+        + '</span></div></div>';
+    }
+    const info = Number.isInteger(state.env.turns) ? arcPauseInfo(state.arcPlan, parsed, state.env.turns, state.cues) : null;
+    if (!info) return '';
+    if (!(info.cuesUsedDuringPause > 0 || info.elapsed >= 3)) return '';
+    const sig = arcPauseWarnSig(info);
+    if (state.arcPauseWarnClosed && state.arcPauseWarnClosed[room] === sig) return '';
+    const warn = info.cuesUsedDuringPause > 0;
+    const msg = warn
+      ? ('⚠ 정지 중 큐 ' + info.cuesUsedDuringPause + '개 사용됨 — 아크와 순서가 어긋날 수 있어요')
+      : ('정지 후 ' + info.elapsed + '턴 지남 — 재개할 때 아크·큐 점검을 권해요');
+    return '<div class="ghMNoti ghMPauseNoti' + (warn ? ' ghMPauseWarn' : '') + '"><div class="ghMNotiHead">'
+      + '<span class="ghMNotiTitle">' + esc(msg) + '</span>'
+      + '<span class="ghMPauseActs">'
+      + '<button class="ghMBtn" data-action="mini-arc-check">점검</button>'
+      + '<button class="ghMBtn ghMIcon" data-action="mini-arc-warn-close" title="닫기">✕</button>'
+      + '</span></div></div>';
   }
   // v3.0.0 7d 지금 방(화면 값)의 완주 — 완주했으면 { parsed, id, closed, seen } · 아니면 null(아크 없음 · 지금 턴을 모름 · 완주 턴을 읽지 못함 · 아직 지나지 않음)
   //   closed · seen = 진행 키에 적힌 지문이 이 아크의 것인지(markArcDone)
@@ -11203,6 +11473,7 @@
     const T = arcDoneTurn(parsed);
     if (T == null) return null;
     const p = state.arcPlan;
+    if (isArcPaused(p, parsed)) return null; // v3.2.1 일시정지 중에는 자유 플레이 턴으로 완주 알림이 뜨지 않음
     const base = arcBaseOf(p);
     if (!(state.env.turns - base > T)) return null;
     const id = arcIdOf(p);
@@ -11241,20 +11512,22 @@
     const autoCover = autoRunCovers(state.env && state.env.room); // v3.0.0 7c 그 방에 정기 점검이 도는 중(아크 · 큐 탭을 덮음 · 설계 표 「정기 점검 순서」)
     // v3.0.0 챕터 · 턴 줄 — 아크 글을 그때그때 읽는다(정본 = 글). 지금 턴을 모르면(채팅 밖 등) 줄을 그리지 않는다.
     const parsed = has ? parseArcCells(state.arc) : null;
-    // v3.0.0 3단계 진행 가이드 스위치(11-05 결정 #4) — 챕터를 읽지 못한 글(칸 없음)은 켜져 있어도 끼울 것이 없어 끈 것으로 보임
+    // v3.0.0 3단계 · v3.2.1 진행 가이드 & 일시정지 통합
+    const arcPaused = !!(has && parsed && parsed.source !== 'whole' && isArcPaused(state.arcPlan, parsed));
     const guideOn = !!(has && parsed && parsed.source !== 'whole' && arcGuideOn(state.arcPlan, parsed));
-    // 11-06 검토 반영: 켜져 있어도 다음 입력에 끼울 것이 없으면(계획한 챕터를 다 지남 · 그 턴의 챕터를 읽지 못함) 넣는다고 쓰지 않음 ·
-    //   무엇을 넣는지(지금 챕터와 다음 챕터 + 심어 둔 비밀의 단서)는 스위치 줄 안내 한 곳에만 적음(상태 줄에도 적으면 휴대폰 폭에서 아래 버튼 줄이 10px 밀림 · qa_run 실측)
+    const turns = (state.env && Number.isInteger(state.env.turns)) ? state.env.turns : null;
+    const pauseInfo = arcPaused ? arcPauseInfo(state.arcPlan, parsed, turns, state.cues) : null;
     let guideNext = null;
-    if (guideOn && state.env && Number.isInteger(state.env.turns)) {
+    if (guideOn && turns != null) {
       const base0 = arcBaseOf(state.arcPlan);
-      guideNext = arcPosition(parsed.cells, Math.max(0, state.env.turns - base0) + 1);
+      guideNext = arcPosition(parsed.cells, Math.max(0, turns - base0) + 1);
     }
     const guideStatus = (!guideNext || guideNext.kind === 'in' || guideNext.kind === 'gap')
       ? 'AD가 답할 때 참고해요 | 채팅 모델에도 넣어요'
       : guideNext.kind === 'past'
         ? 'AD가 답할 때 참고해요 | 계획한 챕터를 다 지나 채팅 모델에는 넣지 않아요'
         : 'AD가 답할 때 참고해요 | 다음 턴의 챕터를 읽지 못해 채팅 모델에는 넣지 않아요';
+    const pausedStatus = '일시정지 중 | 진행 가이드 · 정기 점검 대기 중';
     let statusText;
     if (autoCover) statusText = '정기 점검 중…';
     else if (state.arcBusy) statusText = 'AD 작성 중…';
@@ -11262,20 +11535,11 @@
     else if (state.arcMode === 'adapt') statusText = '각색 중';
     else if (nextMode) statusText = '다음 부를 만드는 중. 새 스토리 아크를 저장해야 바뀌어요'; // v3.0.0 9단계(Claude 초안)
     else if (arcReflectFresh(state.arcReflect)) statusText = '수정안을 보는 중. 적용해야 반영돼요'; // v3.0.0 7단계 · 검토 반영 A4(그사이 아크가 바뀐 안은 그리지 않음)
-    // 10-08 사용자 문의: 「모든 답변」이 채팅 모델의 답변으로 읽혀, 아크를 써 두면 채팅이 그 흐름으로 간다고 이해함 → 누가 읽는지를 적는다
-    //   v3.0.0 3단계: 진행 가이드가 켜져 있으면 채팅 모델에 지금 챕터와 다음 챕터만 넣는다는 것을 적는다
-    else statusText = has ? (guideOn ? guideStatus : 'AD가 답할 때 참고해요 | 채팅 모델에는 전달되지 않아요') : '비어 있음';
+    else statusText = has ? (arcPaused ? pausedStatus : (guideOn ? guideStatus : 'AD가 답할 때 참고해요 | 채팅 모델에는 전달되지 않아요')) : '비어 있음';
     const status = '<div class="ghArcStatus">이 채팅방 전용 | ' + statusText + '</div>'; // 11-10 기획자님 결정(탭 상태 줄)
 
-    const turns = (state.env && Number.isInteger(state.env.turns)) ? state.env.turns : null;
-    // 다시 시작(시작 턴 다시 잡기 · 기획자님 11-05 「지금부터 1턴」) — 문구는 기획자님 11-05 「이 문구로 바꿔」:
-    //   버튼 이름 = 누르면 생기는 일 그대로(「1챕터부터 다시 시작」) · 마우스 올림 설명 없음
-    //   아크 0턴(방금 만든 아크 · 막 다시 잡은 아크)은 눌러도 바뀌는 것이 없어 버튼을 숨김 · 확인 줄을 거침(앞 시작점을 되살릴 길이 없어서)
-    //   진행 키가 없는 아크(2.x 아크 등)는 시작한 때를 몰라 채팅 첫 입력부터 센다는 것을 한 줄로 보인다
-    //   만들기 · 챕터로 나누기는 시작점을 그때로 잡고, 점검 · 각색 · 편집회의 반영 · 직접 고침은 시작점을 그대로 둔다(11-05 흐름 실행으로 잼)
-    //   → 이 버튼은 가끔만 누른다(만들어 두고 나중에 시작할 때 · 옛 판 아크 · 통째로 새로 쓴 아크)
     const base = arcBaseOf(state.arcPlan);
-    const arcT = turns != null ? Math.max(0, turns - base) : 0;
+    const arcT = turns != null ? arcEffectiveTurn(state.arcPlan, turns, parsed) : 0;
     const unitWord = !parsed ? '' : (parsed.source === 'v3' ? '챕터' : (parsed.source === 'parsed' ? '단계' : ''));
     const restartLabel = unitWord ? '1' + unitWord + '부터 다시 시작' : '아크 처음부터 다시 시작';
     const showRestart = has && turns != null && state.arcMode === 'view' && !state.arcBusy && !autoCover && arcT >= 1;
@@ -11309,10 +11573,11 @@
     const restartAsk = (showRestart && state.arcRebaseAsk)
       ? '<div class="ghArcRestart ghArcRestartAsk"><span class="ghArcRestartText"><span class="ghArcRestartWhen">' + esc(ARC_RESTART_WHEN) + '</span><span class="ghArcRestartQ">' + esc(askText) + '</span></span><span class="ghArcRestartBtns"><button class="ghHBtn ghAccent" data-action="arc-rebase-confirm"' + checkLock + '>' + restartLabel + '</button><button class="ghHBtn" data-action="arc-rebase-cancel">그대로 두기</button></span></div>'
       : '';
-    // v3.0.0 7d 「완주」 표시(결정 #22 「완주가 끝난 스토리아크에도 완주가 끝났음을 알려야함」) = 아크의 상태라 팝오버 알림을 닫아도 늘 보임
-    const doneMark = arcDoneNow() ? '<span class="ghArcBadge ghArcBadgeDone">완주</span>' : '';
+    // v3.0.0 7d 「완주」 표시 · v3.2.1 「일시정지」 표시
+    const doneMark = (!arcPaused && arcDoneNow()) ? '<span class="ghArcBadge ghArcBadgeDone">완주</span>' : '';
+    const pauseMark = arcPaused ? '<span class="ghArcBadge ghArcBadgePause">일시정지</span>' : '';
     const turnLine = (has && turns != null)
-      ? '<div class="ghArcTurnBox"><div class="ghArcTurnRow"><div class="ghArcTurn">' + partMark + esc(arcTurnText(parsed, state.arcPlan, turns)) + doneMark + '</div>' + restartBtn + '</div>'
+      ? '<div class="ghArcTurnBox"><div class="ghArcTurnRow"><div class="ghArcTurn">' + partMark + pauseMark + esc(arcTurnText(parsed, state.arcPlan, turns)) + doneMark + '</div>' + restartBtn + '</div>'
         + notes.map((t) => '<div class="ghArcNote">' + esc(t) + '</div>').join('') + restartAsk + '</div>'
       : '';
 
@@ -11395,18 +11660,59 @@
       const splitNote = needSplit
         ? '<div class="ghArcNote">챕터로 나누기: AD가 이 스토리 아크를 챕터로 나눠 다시 써서 편집 화면에 띄워요. 지나간 이야기는 「지나온 이야기」로 모아 두고, 저장하면 남은 이야기가 다음 입력부터 1챕터로 시작돼요.</div>'
         : '';
-      // v3.0.0 3단계 진행 가이드 스위치 줄(11-05 결정 #4 · 자리 = 보기 화면 글 상자 위 · 11-06 Claude가 고름) · 옛 글 안내 = 결정 #4 「채팅 모델에 넣을 수 있어요」
+      // v3.2.1 진행 가이드 · 일시정지 통합 컨트롤 바 (기존 ghArcPaceRow 자리 · data-action="arc-guide-toggle" 유지)
       const whole = parsed.source === 'whole';
-      //   11-06 검토 반영: 같은 일을 가리키는 낱말은 스위치 이름(「넣기」)에 맞춰 「넣어요」로 · 켬 안내에는 심어 둔 비밀의 단서도 들어감을 적음
-      const guideNote = whole ? '챕터로 나누면 채팅 모델에 넣을 수 있어요.'
-        //   11-06 검토 반영(결정 대조 10 · #34 「입력 없이도 넣기」): 「입력할 때마다」 → 「채팅 모델이 답할 때마다」
+      const paceTitle = whole
+        ? '채팅 모델 진행 가이드 · 일시정지'
+        : arcPaused
+          ? '⏸ 스토리 아크 일시정지 중'
+          : guideOn
+            ? '● 스토리 아크 진행 중'
+            : '스토리 아크 진행 가이드 꺼짐';
+      const guideNote = whole ? '챕터로 나누면 채팅 모델 진행 가이드와 일시정지를 쓸 수 있어요.'
+        : arcPaused ? '채팅 모델 진행 가이드와 정기 점검이 멈춰 있어요. 자유롭게 플레이한 뒤 재개하면 멈춘 다음 턴부터 이어져요.'
         : guideOn ? '채팅 모델이 답할 때마다 지금 챕터와 다음 챕터, 심어 둔 비밀의 단서를 넣어요. 채팅 기록에는 남지 않아요.'
-        //   11-15(점4 · 기획자님 「그 글로 맞춰 줘」): 끈 때의 안내도 켠 때와 같은 내용으로(앞에 「켜면」만 붙인 글 · 전에는 「켜면 채팅 모델이 답할 때마다 지금 챕터와 다음 챕터를 넣어요.」)
-        : parsed.source === 'v3' ? '켜면 채팅 모델이 답할 때마다 지금 챕터와 다음 챕터, 심어 둔 비밀의 단서를 넣어요. 채팅 기록에는 남지 않아요.'
         : '이 스토리 아크도 채팅 모델에 넣을 수 있어요. 챕터로 나누면 더 정확하게 따라가요.';
-      // 화면 이름 = ghArcPace…(만들기 전 안내 상자 ghArcGuide와 이름이 겹치지 않게)
-      const guideRow = '<div class="ghArcPaceRow"><label class="ghSwitch"><input type="checkbox" data-action="arc-guide-toggle"' + (guideOn ? ' checked' : '') + (whole ? ' disabled' : '') + '><span class="ghSlider"></span></label>'
-        + '<span class="ghArcPaceText"><span class="ghArcPaceName">채팅 모델에 진행 가이드 넣기</span><span class="ghArcNote">' + esc(guideNote) + '</span></span></div>';
+      const paceBtn = whole
+        ? '<button class="ghArcPaceBtn" data-action="arc-guide-toggle" disabled>챕터로 나누기 필요</button>'
+        : (guideOn
+          ? '<button class="ghArcPaceBtn" data-action="arc-guide-toggle"' + checkLock + '>⏸ 일시정지</button>'
+          : '<button class="ghArcPaceBtn ghAccent" data-action="arc-guide-toggle"' + checkLock + '>' + (arcPaused ? '▶ 이어서 진행' : '▶ 진행 가이드 켜기') + '</button>');
+      const guideRow = '<div class="ghArcPaceRow' + (arcPaused ? ' ghArcPacePaused' : '') + '">'
+        + '<span class="ghArcPaceText"><span class="ghArcPaceName">' + esc(paceTitle) + '</span><span class="ghArcNote">' + esc(guideNote) + '</span></span>'
+        + paceBtn + '</div>';
+      // v3.2.1 일시정지 경과·큐 소모 및 재개 점검 권유 넛지
+      let pauseNudge = '';
+      const roomNow = state.env && state.env.room;
+      const rnNow = !arcPaused ? arcResumeNoticeOf(state.arcPlan) : null;
+      const unsentNow = (state.cues || []).filter((c) => c && !(c.done || c.sentAt)).length;
+      const shortNow = cueArcShort();
+      if (rnNow) {
+        const parts = [];
+        if ((rnNow.elapsed | 0) > 0) parts.push('자유 플레이 ' + rnNow.elapsed + '턴이 지났고');
+        if ((rnNow.cuesUsedDuringPause | 0) > 0) parts.push('정지 중 큐 ' + rnNow.cuesUsedDuringPause + '개를 사용했어요');
+        pauseNudge = '<div class="ghArcNudge ghArcPauseResume"><span class="ghArcNudgeText"><b>재개 점검 권유</b> — ' + esc(parts.join(', '))
+          + '. 남은 아크와 미사용 큐(' + unsentNow + '개' + (shortNow > 0 ? ' · ' + shortNow + '개 부족' : '') + ')를 지금 이야기에 맞춰 볼까요?</span>'
+          + '<span class="ghArcNudgeBtns">'
+          + '<button class="ghHBtn ghAccent" data-action="arc-check"' + (state.arcCheckBusy ? ' disabled' : '') + '>지금 점검</button>'
+          + (unsentNow ? '<button class="ghHBtn" data-action="arc-goto-realign">큐 다시 맞추기</button>' : '<button class="ghHBtn" data-action="tab-cue">큐시트로 가기 →</button>')
+          + '<button class="ghHBtn" data-action="arc-resume-close" title="닫기">✕</button>'
+          + '</span></div>';
+      } else if (arcPaused && pauseInfo && (pauseInfo.cuesUsedDuringPause > 0 || pauseInfo.elapsed >= 1)) {
+        const wSig = arcPauseWarnSig(pauseInfo);
+        if (!(roomNow && state.arcPauseWarnClosed && state.arcPauseWarnClosed[roomNow] === wSig)) {
+          const warnCue = pauseInfo.cuesUsedDuringPause > 0;
+          const msg = warnCue
+            ? ('⚠ 일시정지 중 큐 ' + pauseInfo.cuesUsedDuringPause + '개가 소모돼 아크와 큐시트가 어긋났어요. 재개 전후에 점검이나 큐 다시 맞추기를 권해요.')
+            : ('일시정지 후 ' + pauseInfo.elapsed + '턴이 지났어요. 미사용 큐는 ' + unsentNow + '개예요' + (shortNow > 0 ? '(남은 아크까지 ' + shortNow + '개 부족)' : '') + '. 재개할 때 점검이나 큐 맞추기를 권해요.');
+          pauseNudge = '<div class="ghArcNudge' + (warnCue ? ' ghArcPauseWarn' : '') + '"><span class="ghArcNudgeText">' + esc(msg) + '</span>'
+            + '<span class="ghArcNudgeBtns">'
+            + '<button class="ghArcRestartBtn" data-action="arc-check"' + (state.arcCheckBusy ? ' disabled' : '') + '><span>점검</span></button>'
+            + (warnCue && unsentNow ? '<button class="ghArcRestartBtn" data-action="arc-goto-realign"><span>큐 맞추기</span></button>' : '')
+            + '<button class="ghArcRestartBtn" data-action="arc-warn-close" title="닫기"><span>✕</span></button>'
+            + '</span></div>';
+        }
+      }
       // 11-10 화면 · 동작 제안 여덟째(기획자님 「이 넛지 형태가 가장 나아보임」): 스토리 아크는 있는데 큐가 하나도 없는 동안, 스위치 줄 아래에 테두리 상자 한 줄 + 얇은 테두리 작은 버튼
       //   버튼 = 「1챕터부터 다시 시작」과 같은 꼴 · 누르면 탭의 「큐시트」를 누른 것과 같음(tab-cue) · 큐가 하나라도 생기면 사라짐(탭 이름의 개수 표시와 같은 셈) · 다시 시작 확인 칸 동안은 CSS로 접음
       const nudge = (state.cues && state.cues.length) ? ''
@@ -11417,18 +11723,19 @@
       const autoNote = state.settings.arcAutoCheck ? ''
         : '<div class="ghArcNote">설정에서 「정기 점검」을 켜면, 대화가 쌓일 때마다 AD가 알아서 점검하고 고쳐요.</div>';
       // v3.0.0 9단계 완주한 스토리 아크 = 다음 부 만들기 줄(연작 · 10-24 ② 결정 #4 · 문구 = Claude 초안) · 큐시트 넛지 줄과 같은 꼴
-      const nextNudge = arcDoneNow()
+      const nextNudge = (!arcPaused && arcDoneNow())
         ? '<div class="ghArcNudge"><span class="ghArcNudgeText">이 스토리 아크를 완주했어요. 이어지는 이야기가 있다면 다음 부를 만들 수 있어요.</span>'
           + '<button class="ghArcRestartBtn" data-action="arc-next"' + checkLock + '><span>다음 부 만들기</span></button></div>'
         : '';
       body = guideRow
+        + pauseNudge
         + nudge
         + relMoveHtml()        // v3.0.0 9단계 받아온 관계 탭의 인물 항목 [적용] 줄(결정 #45)
         + pairBoxHtml(parsed)  // 짝 로어북 「AD 진행 기록」 줄 · 미리보기(받아온 스토리 아크 · 항목이 이미 있는 방)
         + nextNudge
         + arcUndoHtml() // v3.0.0 7c 정기 점검 되돌리기 줄(아크 글 바로 위)
         + '<div class="ghArcStack">' // 11-10 글 상자 + 점검 결과 = 한 묶음(탭 안에서 글 상자가 차지하던 자리 · 펼친 점검 결과가 이 묶음 안에서 글 위로 덮임)
-        + '<div class="ghArcView ghArcGrow">' + arcViewHtml(state.arc, parsed, turns != null ? arcT : null, guideOn, !!(state.arcPlan && state.arcPlan.ledgerOpen)) + '</div>'
+        + '<div class="ghArcView ghArcGrow">' + arcViewHtml(state.arc, parsed, turns != null ? arcT : null, guideOn, !!(state.arcPlan && state.arcPlan.ledgerOpen), arcPaused) + '</div>'
         + checkGhost + check
         + '</div>'
         + delAsk
@@ -11596,7 +11903,39 @@
       const nextIdx = items.findIndex((c) => !(c.done || c.sentAt)); // 사용 표시가 없는 첫 큐 = 다음 차례
       const leftAll = cueLeftNow(); // 11-15 「남음」: 스토리 아크의 계획한 턴을 모두 돈 뒤면 사용하지 않은 큐의 표시가 「미사용」 대신 「남음」
       const sel = cueSelIds();
-      body = cueRealignHtml() + cueOptsHtml(true) + '<div class="ghCueList">' + items.map((c, i) => {
+      // v3.2.1 큐시트 탭 상단 아크 일시정지 / 재개 안내 띠
+      let cuePauseBanner = '';
+      if (state.arc && state.arc.trim() && state.env) {
+        const parsedArc = parseArcCells(state.arc);
+        const pInfo = Number.isInteger(state.env.turns) ? arcPauseInfo(state.arcPlan, parsedArc, state.env.turns, items) : null;
+        const rnCue = !pInfo ? arcResumeNoticeOf(state.arcPlan) : null;
+        const hasUnsentCue = nextIdx >= 0;
+        if (pInfo) {
+          const warnCue = pInfo.cuesUsedDuringPause > 0;
+          const unit = parsedArc.source === 'v3' ? '챕터' : '단계';
+          const where = pInfo.pausedChapter != null
+            ? (pInfo.pausedChapter + unit + (pInfo.pausedArcTurn != null ? ' ' + pInfo.pausedArcTurn + '턴째에서' : '에서'))
+            : '';
+          const msg = warnCue
+            ? ('⚠ 아크가 ' + (where ? where + ' ' : '') + '일시정지 중인데 큐 ' + pInfo.cuesUsedDuringPause + '개가 소모됐어요' + (pInfo.elapsed > 0 ? '(+' + pInfo.elapsed + '턴)' : '') + '. 아크와 큐 순서를 맞추려면 「다시 맞추기」나 아크 점검을 눌러 주세요.')
+            : ('⏸ 스토리 아크가 ' + (where ? where + ' ' : '') + '일시정지 중이에요' + (pInfo.elapsed > 0 ? ' (+' + pInfo.elapsed + '턴 경과)' : '') + '. 정지 중에 큐를 보내면 아크와 어긋날 수 있어요.');
+          cuePauseBanner = '<div class="ghArcNudge' + (warnCue ? ' ghArcPauseWarn' : '') + '"><span class="ghArcNudgeText">' + esc(msg) + '</span>'
+            + '<span class="ghArcNudgeBtns">'
+            + (warnCue && hasUnsentCue ? '<button class="ghHBtn" data-action="cue-realign">다시 맞추기</button>' : '')
+            + '<button class="ghHBtn ghAccent" data-action="arc-guide-toggle">▶ 아크 재개</button>'
+            + '</span></div>';
+        } else if (rnCue) {
+          const bits = [];
+          if ((rnCue.elapsed | 0) > 0) bits.push('+' + rnCue.elapsed + '턴 경과');
+          if ((rnCue.cuesUsedDuringPause | 0) > 0) bits.push('큐 ' + rnCue.cuesUsedDuringPause + '개 소모');
+          cuePauseBanner = '<div class="ghArcNudge ghArcPauseResume"><span class="ghArcNudgeText"><b>아크 재개됨</b> — 정지 중 ' + esc(bits.join(' · ')) + '. 남은 미사용 큐를 지금 흐름에 다시 맞출 수 있어요.</span>'
+            + '<span class="ghArcNudgeBtns">'
+            + (hasUnsentCue ? '<button class="ghHBtn ghAccent" data-action="cue-realign">다시 맞추기</button>' : '')
+            + '<button class="ghHBtn" data-action="arc-resume-close" title="닫기">✕</button>'
+            + '</span></div>';
+        }
+      }
+      body = cuePauseBanner + cueRealignHtml() + cueOptsHtml(true) + '<div class="ghCueList">' + items.map((c, i) => {
         const open = state.cueOpenId === c.id;
         const done = !!(c.done || c.sentAt);
         const pv = splitCueOoc(c.text || '').body; // 11-10 기획자님 결정: 한 줄 미리보기 = 숨김 OOC를 뺀 본문만(편집 칸에는 지금처럼 숨김 OOC도 보임)
@@ -13319,6 +13658,36 @@
         render();
         return;
       }
+      // v3.2.1 팝오버 원클릭 스토리 아크 일시정지/재개 및 경과·재개 권유 액션
+      if (action === 'mini-arc-pause-toggle') {
+        await toggleArcPause();
+        return;
+      }
+      if (action === 'mini-arc-check') {
+        await openPanel('list');
+        if (state.env) { state.screen = 'arc'; state.arcMode = 'view'; render(); await runArcCheck(); }
+        return;
+      }
+      if (action === 'mini-cue-realign') {
+        await openPanel('list');
+        if (state.env) { state.screen = 'cue'; render(); await runCueRealign(); }
+        return;
+      }
+      if (action === 'mini-arc-resume-close') {
+        if (state.env) await dismissArcResumeNotice(state.env.room);
+        state.miniTapGuardUntil = Date.now() + MINI_TAP_GUARD_MS;
+        render();
+        return;
+      }
+      if (action === 'mini-arc-warn-close') {
+        if (state.env && state.arc && state.arc.trim()) {
+          const info = Number.isInteger(state.env.turns) ? arcPauseInfo(state.arcPlan, parseArcCells(state.arc), state.env.turns, state.cues) : null;
+          if (info) state.arcPauseWarnClosed[state.env.room] = arcPauseWarnSig(info);
+        }
+        state.miniTapGuardUntil = Date.now() + MINI_TAP_GUARD_MS;
+        render();
+        return;
+      }
       // v3.0.0 「큐를 모두 썼어요」 안내의 ✕(11-10) — 지금 큐의 번호표들을 이 채팅방의 큐 옵션에 적어 둠(새로 만든 큐가 생겨 또 다 쓰면 다시 뜸)
       if (action === 'mini-cue-out-close') {
         if (state.env) {
@@ -13917,19 +14286,27 @@
           render();
           break;
         case 'arc-guide-toggle': {
-          // v3.0.0 3단계 진행 가이드 스위치(11-05 결정 #4) — 채팅마다 · 진행 키의 guide 칸 · 진행 키가 없는 옛 아크는 시작 턴 0으로 새로 씀(채팅 첫 입력부터 세던 것과 같음)
-          if (!state.env || !(state.arc && state.arc.trim())) break;
-          const pg = parseArcCells(state.arc);
-          if (pg.source === 'whole') { render(); break; }
-          const on = !arcGuideOn(state.arcPlan, pg);
-          const room = state.env.room;
-          const prevPlan = await loadArcPlan(room);
-          // 진행 키가 없던 옛 아크에 새로 쓰면 legacyStart = 시작한 때를 모른다는 표시(아크 탭 안내를 남김 · 「1챕터부터 다시 시작」이 지움 · 11-06 검토)
-          const plan = Object.assign({ v: 1, baseTurn: 0, meta: {}, createdAt: Date.now() }, prevPlan || { legacyStart: true }, { guide: on });
-          await saveArcPlan(room, plan);
-          if (state.env && state.env.room === room) state.arcPlan = plan;
+          await toggleArcPause();
+          break;
+        }
+        case 'arc-goto-realign': {
+          if (!state.env) break;
+          state.screen = 'cue';
           render();
-          toast(on ? '이제 채팅 모델에 진행 가이드를 넣어요' : '이제 채팅 모델에 진행 가이드를 넣지 않아요'); // 11-06 검토 반영(결정 대조 10) · 11-11 검토 반영: 알림은 다시 그린 뒤에(전에는 뜨자마자 지워져 보이지 않음)
+          await runCueRealign();
+          break;
+        }
+        case 'arc-resume-close': {
+          if (state.env) await dismissArcResumeNotice(state.env.room);
+          render();
+          break;
+        }
+        case 'arc-warn-close': {
+          if (state.env && state.arc && state.arc.trim()) {
+            const info = Number.isInteger(state.env.turns) ? arcPauseInfo(state.arcPlan, parseArcCells(state.arc), state.env.turns, state.cues) : null;
+            if (info) state.arcPauseWarnClosed[state.env.room] = arcPauseWarnSig(info);
+          }
+          render();
           break;
         }
         case 'arc-ledger-toggle': {
@@ -14999,6 +15376,8 @@
     const arcText = await loadArc(room);
     if (!(arcText && arcText.trim())) return; // 아크가 없으면 점검할 것이 없음(기준도 적지 않음 · 아크를 만든 뒤 첫 응답에서 기준을 잡음)
     const plan = await loadArcPlan(room);
+    const pc0 = parseArcCells(arcText);
+    if (isArcPaused(plan, pc0)) return; // v3.2.1 일시정지 중에는 정기 점검 대기
     const msgNow = countMessages(cur.chat);
     const st = arcStateFor(await loadArcState(room), plan);
     const baseMsg = Number.isInteger(st.baseMsg) ? st.baseMsg : null;
@@ -15039,6 +15418,7 @@
   //   c = { env, room, arcText, plan, msgNow, every(정기 점검 간격 · 결정 B7), readCount(점검이 읽을 대화 수 · 결정 B13), turnsNow, lastSig }
   const AUTO_WHY = {
     arc: '점검하는 사이 아크나 시작점이 바뀌었어요.',
+    paused: '점검하는 사이 스토리 아크를 일시정지했어요.',
     edit: '점검하는 사이 그 채팅방의 아크나 큐시트 작업이 시작됐어요.',
     moved: '점검하는 사이 다른 채팅방으로 옮겼어요.',
     off: '점검하는 사이 정기 점검을 껐어요.',
@@ -15068,7 +15448,9 @@
         const chat = await api.getChatFromIndex(c.env.charIdx, c.env.chatIdx);
         if (countMessages(chat) < c.msgNow || lastMsgSig(chat, c.msgNow) !== c.lastSig) throw autoSkip('last', true);
         if (!state.settings.arcAutoCheck) throw autoSkip('off');
-        if (hashStr(await loadArc(room)) !== hashStr(c.arcText) || arcIdOf(await loadArcPlan(room)) !== arcIdOf(c.plan)) throw autoSkip('arc');
+        const planNow = await loadArcPlan(room);
+        if (isArcPaused(planNow, parseArcCells(c.arcText))) throw autoSkip('paused');
+        if (hashStr(await loadArc(room)) !== hashStr(c.arcText) || arcIdOf(planNow) !== arcIdOf(c.plan)) throw autoSkip('arc');
         const cuesNow = await loadCues(room);
         if (autoCheckDeferred(room, c.arcText, c.plan, true, { cues: cuesNow, msgNow: c.msgNow, every: c.every })) throw autoSkip('edit'); // 결정 B7: 간격이 지난 직접 점검 결과로 멈추지 않게 같은 셈
         return { chat, cuesNow, cuesSame: cueSheetSig(cuesNow) === cueSheetSig(cues0) && countTurns(chat) === c.turnsNow };
@@ -15254,7 +15636,12 @@
   //   알약에는 방 감시가 없음(showPill이 멈춤) → 자리가 바뀌었으면 여기서 방을 다시 파악하고 그 방 값을 읽음(읽기가 실패하면 아무 값도 바꾸지 않음 · reloadRoom)
   async function refreshPillDot() {
     try {
-      const dotNow = () => { const d = arcDoneNow(); return !!(d && !d.closed && !d.seen); };
+      const dotNow = () => {
+        const d = arcDoneNow();
+        if (d && !d.closed && !d.seen) return 'done';
+        if (state.arc && state.arc.trim() && isArcPaused(state.arcPlan, parseArcCells(state.arc))) return 'paused';
+        return '';
+      };
       const before = dotNow();
       const charIdx = await api.getCurrentCharacterIndex();
       const chatIdx = await api.getCurrentChatIndex();
