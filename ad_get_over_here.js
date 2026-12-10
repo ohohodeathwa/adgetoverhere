@@ -1,7 +1,7 @@
 //@name AD_get_over_here
-//@display-name AD야 잠깐 와봐 v3.2.1
+//@display-name AD야 잠깐 와봐 v3.2.2
 //@api 3.0
-//@version 3.2.1
+//@version 3.2.2
 //@update-url https://raw.githubusercontent.com/ohohodeathwa/adgetoverhere/main/ad_get_over_here.js
 //@link https://github.com/ohohodeathwa/adgetoverhere Documentation
 
@@ -180,7 +180,7 @@
   const SETTING_ID = 'ad-plugin-setting';
   // v2.2.0 구간별 고정 제한(로어북 60,000자 · 장기기억 20,000자 · 변수 값 4,000자) 폐지 → 토큰 안전장치 하나로(기획자님 09-29)
   const FENCE = '```';
-  const AD_VERSION = '3.2.1';
+  const AD_VERSION = '3.2.2';
   // v2.3.0 AD 카드 연동(회의 기억) — 기획자님 09-30 확정(dev_notes 2.3.0 절):
   // 회의 응답마다 끝에 <meeting_memo> 한 줄(질문 요지 · 답 요지 · 마지막 말)을 받아 회의 목록 항목에 저장하고,
   // AD 카드의 본 모델 요청 때 모든 카드 · 모든 채팅을 통틀어 최근 N건을 <meeting_notes> 시스템 메시지로 끼운다. 카드 · 채팅에 쓰는 것 0.
@@ -653,6 +653,7 @@
     bundleBusy: false,
     bundleErr: '',
     deleteTargetId: null,
+    rewindAsk: null,       // 12-10 편집회의 되감기 확인 상자 — null | { threadId, idx }(확인 중인 감독님 말의 자리)
     toastTimer: null,
     // 11-15 QA 3라운드 전 보완(기획자님 「3라운드 전에 고칠 수 있는건 전부 고칠것」): AD에게 맡긴 일이 실패했을 때 그 탭에 남는 줄 — 「탭:채팅방」 → 잠깐 뜨는 알림과 같은 글
     //   저장하지 않음(이번 세션) · 그 채팅방의 그 탭에서만 보임 · 같은 탭의 일을 다시 맡기거나 [닫기]를 누르면 걷음(failKeep · failKeepClear · failKeepHtml)
@@ -1086,6 +1087,18 @@
       panelDraftDirty.set(room, null);
       clearTimeout(panelDraftTimer);
       panelDraftTimer = setTimeout(() => { flushPanelDraft().catch(() => {}); }, 500);
+    }
+  }
+
+  // 12-10 되감기로 AD 답이 회의에서 빠졌을 때 그 회의의 메모를 비움(메모는 마지막 답에서 뗀 것이라 빠진 답의 내용을 담음) · 다음 답이 새로 씀
+  async function clearMeetingMemo(threadId) {
+    try {
+      const entry = state.index.find((t) => t.id === threadId);
+      if (!entry || !entry.memo) return;
+      delete entry.memo;
+      await saveIndex();
+    } catch (e) {
+      console.warn('[AD] 회의 메모 비우기 실패', e);
     }
   }
 
@@ -10134,9 +10147,23 @@
       // v3.0.0 11단계: 진단 자료가 붙어 간 말씀에는 그 사실을 한 줄로(자료 자체는 회의 기록에 남기지 않음)
       const dw = m.diag ? diagWantText(m.diag.want) : null;
       const diagNote = (dw && dw.names) ? '<div class="ghDiagSent">카드 ' + dw.names + dw.obj + ' 같이 보냈어요</div>' : '';
+      // 12-10 되감기(기획자님 「그 인풋을 입력하기 직전 상태로 되돌림」 · 「호출이 다 끝난 뒤 되감기버튼을 노출하는걸로」 · 「확인창은 띄워도 됨」 · 「안내문구는 그렇게. 취소/되감기 버튼」 · 「복사」 줄 고침 = 기획자님 「고쳐」)
+      //   뒤에 말이 있는 감독님 말마다 「되감기」 → 누르면 그 말 아래에 확인 상자 → [되감기]면 그 말부터 끝까지 회의에서 빼고 그 말의 글을 입력란으로(「입력란으로 되돌리기」와 같은 길)
+      //   마지막 말이 답을 받지 못한 말이면 「입력란으로 되돌리기」가 같은 일을 함
+      const canRewind = !isLast && !state.sending;
+      const rw = state.rewindAsk;
+      const asking = canRewind && !!rw && !!state.thread && rw.threadId === state.thread.id && rw.idx === i;
+      const later = state.thread ? state.thread.messages.length - i - 1 : 0;
+      const rewindBtn = (canRewind && !asking) ? '<button class="ghAct" data-action="msg-rewind" data-idx="' + i + '">되감기</button>' : '';
+      const rewindAsk = asking
+        ? '<div class="ghConfirm ghRewindAsk">이 말과 그 뒤의 말 ' + later + '개가 회의에서 지워져요. 되감을까요?'
+          + '<div class="ghRewindBtns"><button class="ghHBtn" data-action="rewind-cancel">취소</button>'
+          + '<button class="ghHBtn ghDanger" data-action="rewind-confirm" data-idx="' + i + '">되감기</button></div></div>'
+        : '';
       return '<div class="ghMsg ghMsgUser"><div class="ghBubbleWrap ghWrapUser">'
         + '<div class="ghBubbleUser">' + renderRich(m.content) + diagNote + '</div>'
-        + '<div class="ghMsgActs ghActsUser"><button class="ghAct" data-action="msg-copy" data-idx="' + i + '">복사</button></div>'
+        + '<div class="ghMsgActs ghActsUser"><button class="ghAct" data-action="msg-copy" data-idx="' + i + '">복사</button>' + rewindBtn + '</div>'
+        + rewindAsk
         + failRow
         + '</div></div>';
     }
@@ -10463,6 +10490,8 @@
     .ghNewRow { display: flex; justify-content: center; padding: 14px 0; }
     .ghFailRow { display: flex; gap: 6px; align-items: center; justify-content: flex-end; color: #c0564e; font-size: 12px; margin-top: 4px; }
     .ghFailRowAd { justify-content: flex-start; } /* 11-15 AD 답 아래의 「다시 시도」 실패 줄 = 왼쪽(AD 쪽)에 */
+    .ghRewindAsk { margin-top: 6px; } /* 12-10 되감기 확인 상자 = 감독님 말풍선 아래(데이터 청소 확인과 같은 상자) */
+    .ghRewindBtns { display: flex; gap: 8px; justify-content: flex-end; }
 
     .ghMsg { display: flex; margin: 12px 0; }
     .ghMsgUser { justify-content: flex-end; }
@@ -12786,6 +12815,7 @@
     state.thread = null;
     state.confirmCleanup = null;
     state.deleteTargetId = null;
+    state.rewindAsk = null; // 12-10 되감기 확인 상자도 방이 바뀌면 닫음
     state.arcBusy = false;
     state.arcBusyKind = ''; // v3.0.0 7단계: 바쁨을 풀 때 안내 글 종류도 같이(큐 호출과 같은 방식)
     state.arcMode = (state.arc && state.arc.trim()) ? 'view' : 'create';
@@ -12863,6 +12893,7 @@
     state.thread = t;
     state.screen = 'chat';
     state.draftInput = '';
+    state.rewindAsk = null; // 12-10 되감기 확인 상자는 새 회의에서 닫힘
     render();
   }
 
@@ -12881,6 +12912,7 @@
     state.screen = 'chat';
     state.draftInput = meetDraftOf(t); // 11-11 그 회의에 입력하던 글을 되살림(회의마다 따로)
     state.titleEditing = false;
+    state.rewindAsk = null; // 12-10 되감기 확인 상자는 회의를 열 때 닫힘
     render();
   }
 
@@ -12916,6 +12948,7 @@
 
   async function reroll() {
     if (state.sending || !state.thread) return;
+    state.rewindAsk = null; // 12-10 다시 시도하면 되감기 확인 상자는 닫힘
     const thread = state.thread;
     const msgs = thread.messages;
     if (!msgs.length || msgs[msgs.length - 1].role !== 'assistant') return;
@@ -13037,6 +13070,7 @@
     state.thread = t;
     state.screen = 'chat';
     state.draftInput = '';
+    state.rewindAsk = null; // 12-10 되감기 확인 상자는 갈라 연 새 회의에서 닫힘
     render();
     toast('이 답변으로 새 회의를 열었어요.');
   }
@@ -13046,6 +13080,7 @@
     const input = document.getElementById('ghInput');
     const question = (input ? input.value : '').trim();
     if (!question) return;
+    state.rewindAsk = null; // 12-10 보내면 되감기 확인 상자는 닫힘
 
     const sel = document.getElementById('ghModelSel');
     if (sel && sel.value !== state.settings.modelMode) {
@@ -14565,6 +14600,39 @@
             noteMeetDraft(state.thread, m.content); // 11-11 입력란으로 되돌린 글도 입력하던 글로 남김
             render();
           }
+          break;
+        }
+        // 12-10 되감기(renderMessage의 감독님 말 주석과 같은 말씀): 확인 상자 열기 · 취소 · 되감기
+        case 'msg-rewind': {
+          if (state.sending || !state.thread) break;
+          const idx = parseInt(el.dataset.idx, 10);
+          const m = state.thread.messages[idx];
+          if (!m || m.role !== 'user' || idx >= state.thread.messages.length - 1) break;
+          state.rewindAsk = { threadId: state.thread.id, idx };
+          render();
+          break;
+        }
+        case 'rewind-cancel':
+          state.rewindAsk = null;
+          render();
+          break;
+        case 'rewind-confirm': {
+          const ask = state.rewindAsk;
+          state.rewindAsk = null;
+          const thread = state.thread;
+          const idx = parseInt(el.dataset.idx, 10);
+          const m = thread ? thread.messages[idx] : null;
+          if (state.sending || !thread || !ask || ask.threadId !== thread.id || ask.idx !== idx || !m || m.role !== 'user') { render(); break; }
+          const cut = thread.messages.splice(idx); // 그 말부터 끝까지 회의에서 뺌
+          // 「입력란으로 되돌리기」와 같은 길: 그 말에 붙어 가던 진단 자료는 다시 「다음 말씀에 같이 보낼 자료」로
+          if (m.diag && Array.isArray(m.diag.want) && m.diag.want.length && !thread.diag) thread.diag = { want: m.diag.want.slice(), symptoms: (m.diag.symptoms || []).slice(), at: Date.now(), tok: 0 };
+          await saveThread(thread);
+          // 뺀 말에 AD 답이 있으면 회의 메모(AD 카드가 읽는 회의 요약 · 마지막 답에서 뗀 것)도 비움 · 다음 답이 새로 씀
+          if (cut.some((x) => x && x.role === 'assistant')) await clearMeetingMemo(thread.id);
+          failKeepClear('meet', thread.id);
+          state.draftInput = m.content;
+          noteMeetDraft(thread, m.content);
+          render();
           break;
         }
         case 'export-md': exportThreadMd(); break;
